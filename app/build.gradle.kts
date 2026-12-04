@@ -28,8 +28,8 @@ android {
         applicationId = "ru.opencode.safe"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "2.15"
+        versionCode = 27
+        versionName = "2.16"
         vectorDrawables { useSupportLibrary = true }
         buildConfigField("String", "GOOGLE_CLIENT_ID", "\"$googleClientId\"")
     }
@@ -56,6 +56,15 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    lint {
+        // Ошибки линта ломают сборку — так регрессии не доезжают до релиза.
+        abortOnError = true
+        warningsAsErrors = false
+        checkDependencies = true
+        disable += setOf("GradleDependency", "AndroidGradlePluginVersion", "OldTargetApi")
+        lintConfig = file("lint.xml")
     }
 
     compileOptions {

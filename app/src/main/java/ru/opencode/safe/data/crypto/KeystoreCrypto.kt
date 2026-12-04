@@ -48,19 +48,22 @@ class KeystoreCrypto(private val alias: String = "safe_vault_key") {
         return cipher.doFinal(body)
     }
 
+    /**
+     * Читает расшифрованный текст. null — файла нет или он пустой; исключение —
+     * файл есть, но расшифровать его не удалось (ключ другой, файл повреждён).
+     */
     fun readText(file: File): String? {
         if (!file.exists()) return null
         val bytes = file.readBytes()
         if (bytes.isEmpty()) return null
-        return runCatching { String(decrypt(bytes), Charsets.UTF_8) }.getOrNull()
+        return String(decrypt(bytes), Charsets.UTF_8)
     }
 
+    /**
+     * Пишет файл атомарно: старая версия либо новая, промежуточных состояний нет.
+     */
     fun writeText(file: File, text: String) {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeBytes(encrypt(text.toByteArray(Charsets.UTF_8)))
-        if (file.exists()) file.delete()
-        tmp.renameTo(file)
+        AtomicFile.write(file, encrypt(text.toByteArray(Charsets.UTF_8)))
     }
 
     fun wipe() {

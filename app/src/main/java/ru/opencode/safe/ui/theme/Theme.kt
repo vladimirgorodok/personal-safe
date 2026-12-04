@@ -21,15 +21,14 @@ data class UiOpacity(
     val card: Float = 1f,
     val background: Float = 1f,
     val border: Float = 1f,
+    /**
+     * Стеклянные эффекты: полупрозрачные карточки вместо сплошной заливки.
+     * Выключенный переключатель раньше вообще ни на что не влиял.
+     */
+    val glass: Boolean = true,
 )
 
 val LocalUiOpacity = staticCompositionLocalOf { UiOpacity() }
-
-fun isDarkNow(mode: DarkMode): Boolean = when (mode) {
-    DarkMode.SYSTEM -> false
-    DarkMode.LIGHT -> false
-    DarkMode.DARK -> true
-}
 
 @Composable
 fun resolveDark(mode: DarkMode): Boolean = when (mode) {
@@ -82,8 +81,3 @@ fun ThemeSet.backgroundBrush(dark: Boolean, accentOpacity: Float = 1f): Brush {
         Brush.linearGradient(listOf(base, accent(gradient.getOrNull(0), 0.10f), base))
     }
 }
-
-fun accentBrush(themeSet: ThemeSet): Brush = Brush.linearGradient(themeSet.gradient)
-
-val SafeGlassStroke: Color
-    get() = Color.White.copy(alpha = 0.18f)

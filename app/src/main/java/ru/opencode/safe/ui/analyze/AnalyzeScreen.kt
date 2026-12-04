@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ru.opencode.safe.data.ai.AgentSource
 import ru.opencode.safe.data.ai.AiProviders
+import ru.opencode.safe.data.ai.AnalysisDraft
 import ru.opencode.safe.data.model.AiConfig
 import ru.opencode.safe.data.model.Category
 import ru.opencode.safe.data.model.FieldTemplates
@@ -77,6 +79,9 @@ import ru.opencode.safe.ui.components.SectionTitle
 import ru.opencode.safe.ui.components.SecretFieldRow
 import ru.opencode.safe.ui.components.TypeBadge
 import ru.opencode.safe.ui.components.copyableFieldsText
+import ru.opencode.safe.ui.components.contentWidth
+import ru.opencode.safe.ui.components.rememberWindowWidth
+import ru.opencode.safe.ui.components.horizontalPadding
 
 @Composable
 fun AnalyzeScreen(
@@ -90,7 +95,7 @@ fun AnalyzeScreen(
     onClearAttachments: () -> Unit,
     onClear: () -> Unit,
     onRun: () -> Unit,
-    onSave: (categoryId: String?, newCategoryName: String?, fields: List<SecretField>) -> Unit,
+    onSave: (categoryId: String?, newCategoryName: String?, draft: AnalysisDraft) -> Unit,
     onOpenLink: (String) -> Unit,
     onCopy: (String) -> Unit,
     onOpenAiSettings: () -> Unit,
@@ -147,9 +152,15 @@ fun AnalyzeScreen(
     }
 
     Scaffold(containerColor = Color.Transparent) { padding ->
+        val windowWidth = rememberWindowWidth()
+        val hPad = windowWidth.horizontalPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 40.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .contentWidth(windowWidth),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 4.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
@@ -461,10 +472,17 @@ fun AnalyzeScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
+                                // В сейф уходит черновик с экрана: правки пользователя
+                                // (название, описание, примечание) не должны теряться.
                                 onSave(
                                     selectedCategory,
                                     if (selectedCategory == null) result.categoryName else null,
-                                    fields.filter { it.label.isNotBlank() || it.value.isNotBlank() },
+                                    AnalysisDraft(
+                                        title = title,
+                                        description = description,
+                                        note = note,
+                                        fields = fields.filter { it.label.isNotBlank() || it.value.isNotBlank() },
+                                    ),
                                 )
                             },
                             modifier = Modifier.weight(1f).height(52.dp),

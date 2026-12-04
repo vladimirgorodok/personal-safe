@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,9 +46,12 @@ import ru.opencode.safe.ui.components.BrandAvatar
 import ru.opencode.safe.ui.components.Appear
 import ru.opencode.safe.ui.components.EmptyState
 import ru.opencode.safe.ui.components.GlassCard
+import ru.opencode.safe.ui.components.contentWidth
+import ru.opencode.safe.ui.components.rememberWindowWidth
 import ru.opencode.safe.ui.components.SafeTopBar
 import ru.opencode.safe.ui.components.TypeBadge
 import ru.opencode.safe.ui.components.mask
+import ru.opencode.safe.ui.components.horizontalPadding
 
 @Composable
 fun BrandDetailScreen(
@@ -62,9 +66,15 @@ fun BrandDetailScreen(
 ) {
     val categoryById = categories.associateBy { it.id }
     Scaffold(containerColor = Color.Transparent) { padding ->
+        val windowWidth = rememberWindowWidth()
+        val hPad = windowWidth.horizontalPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 40.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .contentWidth(windowWidth),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 4.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { SafeTopBar(name, onBack = onBack, subtitle = "${secrets.size} секретов") }

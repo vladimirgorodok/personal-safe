@@ -10,7 +10,36 @@ package ru.opencode.safe.data.backup
  */
 object BackupSafety {
 
+    /**
+     * Что известно об удалённой копии.
+     *
+     * Различать «пусто» и «не удалось прочитать» обязательно: раньше ошибка расшифровки
+     * считалась нулевым числом секретов, и хорошая копия молча затиралась.
+     */
+    sealed interface RemoteState {
+        /** Копии нет. */
+        data object Absent : RemoteState
+
+        /** Копия прочитана: известно, сколько в ней секретов. */
+        data class Known(val secrets: Int) : RemoteState
+
+        /** Копия есть, но прочитать её не удалось — состояние неизвестно. */
+        data class Unreadable(val reason: String) : RemoteState
+    }
+
     fun safeToOverwrite(localSecrets: Int, remoteSecrets: Int): Boolean = remoteSecrets <= localSecrets
+
+    /**
+     * Можно ли перезаписать удалённую копию.
+     *
+     * Если копию не удалось прочитать, перезаписывать её нельзя: неизвестно, что там
+     * лежит, а потерять данные молча недопустимо.
+     */
+    fun safeToOverwrite(localSecrets: Int, remote: RemoteState): Boolean = when (remote) {
+        is RemoteState.Absent -> true
+        is RemoteState.Known -> safeToOverwrite(localSecrets, remote.secrets)
+        is RemoteState.Unreadable -> false
+    }
 
     /** Что делать при запуске, если в Google Drive уже лежит копия. */
     enum class StartupAction {
@@ -37,5 +66,15 @@ object BackupSafety {
         freshInstall && localSecrets == 0 -> StartupAction.RESTORE
         remoteSecrets > localSecrets -> StartupAction.OFFER
         else -> StartupAction.NONE
+    }
+
+    /**
+     * Решение по копии, состояние которой неизвестно: показать предложение в любом случае,
+     * когда копия вообще есть — пусть решение принимает пользователь.
+     */
+    fun startupAction(freshInstall: Boolean, localSecrets: Int, remote: RemoteState): StartupAction = when (remote) {
+        is RemoteState.Absent -> StartupAction.NONE
+        is RemoteState.Unreadable -> StartupAction.OFFER
+        is RemoteState.Known -> startupAction(freshInstall, localSecrets, remote.secrets)
     }
 }

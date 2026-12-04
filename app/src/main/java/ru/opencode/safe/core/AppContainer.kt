@@ -22,10 +22,12 @@ class AppContainer(context: Context) {
 
     val aiClient = AiClient(http)
     val analyzer = AgentAnalyzer(aiClient)
-    val icons = IconRepository(File(context.filesDir, "icons"), http)
+    val icons = IconRepository(
+        File(context.filesDir, "icons"),
+        http,
+        context.applicationContext,
+    )
 
     private val crypto = KeystoreCrypto()
     val vault = VaultStore(File(context.filesDir, "vault.enc"), crypto)
-
-    val cacheDir: File = File(context.cacheDir, "attachments").apply { mkdirs() }
 }

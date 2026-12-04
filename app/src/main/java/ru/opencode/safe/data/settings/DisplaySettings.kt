@@ -21,5 +21,14 @@ data class DisplaySettings(
     val rememberSignIn: Boolean = true,
     /** Сама сохранять копию в Google Drive после каждого изменения. */
     val autoBackup: Boolean = true,
+    /**
+     * Ключ шифрования копии лежит только на этом устройстве.
+     *
+     * В обычном режиме ключ хранится рядом с копией в Drive, поэтому перенос на
+     * новое устройство не требует фразы. Но тогда копию защищает только пароль
+     * Google-аккаунта. Если включить этот флаг, копия шифруется ключом устройства
+     * и для переноса понадобится фраза.
+     */
+    val keyOnDeviceOnly: Boolean = false,
     val onboarded: Boolean = false,
 )

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,6 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CallSplit
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
@@ -64,6 +68,7 @@ import ru.opencode.safe.data.model.Secret
 import ru.opencode.safe.data.model.UserProfile
 import ru.opencode.safe.ui.BackupState
 import ru.opencode.safe.ui.components.BrandAvatar
+import ru.opencode.safe.ui.components.BrandLogoIcon
 import ru.opencode.safe.ui.components.Appear
 import ru.opencode.safe.ui.components.CategoryAvatar
 import ru.opencode.safe.ui.components.ContourCounter
@@ -72,6 +77,9 @@ import ru.opencode.safe.ui.components.GlassCard
 import ru.opencode.safe.ui.components.ProfileAvatar
 import ru.opencode.safe.ui.components.SectionTitle
 import ru.opencode.safe.ui.components.mask
+import ru.opencode.safe.ui.components.rememberWindowWidth
+import ru.opencode.safe.ui.components.columns
+import ru.opencode.safe.ui.components.horizontalPadding
 
 @Composable
 fun VaultScreen(
@@ -91,26 +99,50 @@ fun VaultScreen(
     backup: BackupState,
     onRestoreFromCloud: () -> Unit,
     onDismissRestoreOffer: () -> Unit,
+    /** Файл сейфа не прочитался — данные на диске целы, но запись заблокирована. */
+    vaultDamaged: String? = null,
+    onOpenBackup: () -> Unit = {},
+    /** Конфликты синхронизации: одну запись изменили на двух устройствах. */
+    conflictCount: Int = 0,
+    onOpenConflicts: () -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     var brandMode by remember { mutableStateOf(false) }
     val categoryById = remember(categories) { categories.associateBy { it.id } }
+    // Сетка зависит от ширины окна: на планшете карточек в ряд больше.
+    val windowWidth = rememberWindowWidth()
+    val columns = windowWidth.columns()
 
-    val filteredSecrets = remember(secrets, query) {
-        if (query.isBlank()) secrets
-        else secrets.filter {
+    // Свежие записи — сверху. Раньше порядок был случайным, а часть списка вообще
+    // не показывалась (первые 60), из-за чего записи выглядели потерянными.
+    val sortedSecrets = remember(secrets) { secrets.sortedByDescending { it.updatedAt } }
+
+    val filteredSecrets = remember(sortedSecrets, query) {
+        if (query.isBlank()) sortedSecrets
+        else sortedSecrets.filter {
             it.title.contains(query, true) || it.value.contains(query, true) ||
                 it.description.contains(query, true) || it.tags.any { t -> t.contains(query, true) }
         }
     }
-    val visibleCategories = remember(categories, query) {
+    // Счётчики считаем один раз, а не перебором по всем секретам в каждой карточке.
+    val countsByCategory = remember(secrets) { secrets.groupingBy { it.categoryId }.eachCount() }
+    // Иконки брендов: домен → файл логотипа (из кэша категорий или общей карты).
+    val brandIconFiles = remember(categories, brandIcons) {
+        buildMap {
+            categories.forEach { cat ->
+                cat.brandDomain?.let { d -> cat.iconFile?.let { put(d, it) } }
+            }
+            putAll(brandIcons)
+        }
+    }
+    val visibleCategories = remember(categories, query, filteredSecrets) {
         if (query.isBlank()) categories
         else categories.filter { cat ->
             cat.name.contains(query, true) || filteredSecrets.any { it.categoryId == cat.id }
         }
     }
-    val brandGroups = remember(secrets, categories, query) {
-        val all = BrandGrouper.group(secrets, categories)
+    val brandGroups = remember(sortedSecrets, categories, query) {
+        val all = BrandGrouper.group(sortedSecrets, categories)
         if (query.isBlank()) all else all.filter { group ->
             group.name.contains(query, true) || group.domain?.contains(query, true) == true
         }
@@ -145,12 +177,33 @@ fun VaultScreen(
             }
         },
     ) { padding ->
+        val hPad = windowWidth.horizontalPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 120.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                // На планшете клавиатура часто плавающая: без этого кнопка «Сохранить»
+                // уезжает под неё.
+                .imePadding(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                start = hPad,
+                end = hPad,
+                top = 12.dp,
+                bottom = 120.dp,
+            ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { Header(profile, secrets.size, categories.size, onOpenSettings, onOpenImageSearch) }
+            if (conflictCount > 0) {
+                item {
+                    ConflictCard(count = conflictCount, onClick = onOpenConflicts)
+                }
+            }
+            vaultDamaged?.let { reason ->
+                item {
+                    DamagedVaultCard(reason = reason, onOpenBackup = onOpenBackup)
+                }
+            }
             if (backup.offerRestore) {
                 item {
                     RestoreOfferCard(
@@ -185,18 +238,18 @@ fun VaultScreen(
             if (!brandMode) {
                 if (query.isBlank()) {
                     item { SectionTitle("Категории", Modifier.padding(top = 4.dp)) }
-                    itemsIndexed(visibleCategories.chunked(2)) { index, rowItems ->
+                    itemsIndexed(visibleCategories.chunked(columns)) { index, rowItems ->
                         Appear(index = index) {
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 rowItems.forEach { category ->
                                     CategoryCard(
                                         category = category,
-                                        count = secrets.count { it.categoryId == category.id },
+                                        count = countsByCategory[category.id] ?: 0,
                                         modifier = Modifier.weight(1f),
                                         onClick = { onOpenCategory(category.id) },
                                     )
                                 }
-                                if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+                                repeat(columns - rowItems.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }
@@ -214,7 +267,7 @@ fun VaultScreen(
                         )
                     }
                 } else {
-                    itemsIndexed(brandGroups.chunked(2)) { index, rowItems ->
+                    itemsIndexed(brandGroups.chunked(columns)) { index, rowItems ->
                         Appear(index = index) {
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 rowItems.forEach { group ->
@@ -225,7 +278,7 @@ fun VaultScreen(
                                         onClick = { onOpenBrand(group.domain ?: group.key, group.name) },
                                     )
                                 }
-                                if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+                                repeat(columns - rowItems.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }
@@ -248,16 +301,91 @@ fun VaultScreen(
                     )
                 }
             } else {
-                itemsIndexed(filteredSecrets.take(60), key = { _, secret -> secret.id }) { index, secret ->
+                itemsIndexed(filteredSecrets, key = { _, secret -> secret.id }) { index, secret ->
                     Appear(index = index) {
                         SecretRow(
                             secret = secret,
                             category = categoryById[secret.categoryId],
+                            brandIconFile = brandIconFiles[secret.brandDomain ?: categoryById[secret.categoryId]?.brandDomain],
                             onClick = { onOpenSecret(secret.id) },
                             onToggleFavorite = { onToggleFavorite(secret.id) },
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Конфликт синхронизации: одну запись изменили на двух устройствах одновременно.
+ * Выбрать автоматически нельзя — не потеряв чужую правку, поэтому решает пользователь.
+ */
+@Composable
+private fun ConflictCard(count: Int, onClick: () -> Unit) {
+    GlassCard(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Rounded.CallSplit,
+                null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Конфликты синхронизации: $count",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Одну запись изменили на двух устройствах — выберите, какую версию оставить",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/**
+ * Сейф на устройстве не прочитался. Данные на диске не тронуты — приложение намеренно
+ * не перезаписывает файл, пока пользователь не восстановит копию из Google Drive.
+ */
+@Composable
+private fun DamagedVaultCard(reason: String, onOpenBackup: () -> Unit) {    GlassCard(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Rounded.Warning,
+                    null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Сейф на этом устройстве не открылся",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Файл сейфа не удалось прочитать: $reason. Мы его не перезаписали — данные на " +
+                    "устройстве целы. Восстановите их из резервной копии в Google Drive.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(12.dp))
+            FilledTonalButton(onClick = onOpenBackup) {
+                Icon(Icons.Rounded.CloudDownload, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Резервная копия")
             }
         }
     }
@@ -414,10 +542,28 @@ private fun BrandCard(group: BrandGroup, iconFile: String?, modifier: Modifier =
 }
 
 @Composable
-private fun SecretRow(secret: Secret, category: Category?, onClick: () -> Unit, onToggleFavorite: () -> Unit) {
+private fun SecretRow(
+    secret: Secret,
+    category: Category?,
+    brandIconFile: String?,
+    onClick: () -> Unit,
+    onToggleFavorite: () -> Unit,
+) {
+    // Логотип бренда важнее иконки категории: по нему сразу видно, чей это ключ.
+    val brandDomain = secret.brandDomain?.takeIf { it.isNotBlank() }
+        ?: category?.brandDomain?.takeIf { it.isNotBlank() }
+    val brandName = brandDomain?.let { ru.opencode.safe.data.ai.BrandCatalog.byDomain(it)?.name }
+
     GlassCard(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (category != null) {
+            if (brandDomain != null) {
+                BrandLogoIcon(
+                    domain = brandDomain,
+                    name = brandName,
+                    size = 42.dp,
+                    iconFile = brandIconFile,
+                )
+            } else if (category != null) {
                 CategoryAvatar(category, 42.dp)
             } else {
                 Box(

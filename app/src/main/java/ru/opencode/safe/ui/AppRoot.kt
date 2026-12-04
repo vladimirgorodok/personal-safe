@@ -27,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +57,10 @@ import ru.opencode.safe.ui.theme.resolveDark
 import ru.opencode.safe.ui.vault.BrandDetailScreen
 import ru.opencode.safe.ui.vault.CategoryDetailScreen
 import ru.opencode.safe.ui.vault.CategoryEditScreen
+import ru.opencode.safe.ui.vault.ChangeLogScreen
 import ru.opencode.safe.ui.vault.ImageSearchScreen
 import ru.opencode.safe.ui.vault.SecretDetailScreen
+import ru.opencode.safe.ui.vault.SyncConflictScreen
 import ru.opencode.safe.ui.vault.VaultScreen
 
 @Composable
@@ -70,6 +73,15 @@ fun AppRoot() {
     val imageSearchState by viewModel.imageSearch.collectAsState()
     val backupState by viewModel.backup.collectAsState()
     val nav = remember { Navigator() }
+    // Стек экранов переживает поворот: на планшете при смене ориентации приложение
+    // возвращалось на главный экран, теряя открытую запись.
+    val navState = rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(navState.value) {
+        if (navState.value.isNotBlank()) nav.decode(navState.value)
+    }
+    LaunchedEffect(nav.stack.size) {
+        navState.value = nav.encode()
+    }
     val activity = remember(context) { context.findActivity() }
     var unlocked by remember { mutableStateOf(false) }
 
@@ -78,6 +90,7 @@ fun AppRoot() {
         card = state.display.cardOpacity,
         background = state.display.backgroundOpacity,
         border = state.display.borderOpacity,
+        glass = state.display.glassEffects,
     )
     val signatureSha1 = remember { appSignatureSha1(context) }
     val googleSupport = remember { checkGoogleSupport(context) }
@@ -141,7 +154,8 @@ fun AppRoot() {
                             LockScreen(
                                 activity = activity as? androidx.fragment.app.FragmentActivity,
                                 onUnlocked = { unlocked = true },
-                                onFallback = { unlocked = true },
+                                // Обхода нет: без подтверждения личности сейф остаётся закрытым.
+                                onFallback = {},
                             )
                         } else {
                             ReadyContent(
@@ -238,6 +252,10 @@ private fun ReadyContent(
                 backup = backupState,
                 onRestoreFromCloud = viewModel::restoreOfferedBackup,
                 onDismissRestoreOffer = viewModel::dismissRestoreOffer,
+                vaultDamaged = state.vaultDamaged,
+                onOpenBackup = { nav.push(Screen.Backup) },
+                conflictCount = viewModel.syncConflicts().size,
+                onOpenConflicts = { nav.push(Screen.SyncConflicts) },
             )
 
             Screen.Analyze -> AnalyzeScreen(
@@ -251,8 +269,8 @@ private fun ReadyContent(
                 onClearAttachments = viewModel::clearAttachments,
                 onClear = viewModel::resetAnalyze,
                 onRun = viewModel::runAnalyze,
-                onSave = { categoryId, newName, fields ->
-                    viewModel.saveAnalyzedResult(categoryId, newName, fields)
+                onSave = { categoryId, newName, draft ->
+                    viewModel.saveAnalyzedResult(categoryId, newName, draft)
                     viewModel.resetAnalyze()
                     nav.resetTo(Screen.Vault)
                 },
@@ -302,6 +320,7 @@ private fun ReadyContent(
                 display = state.display,
                 themeName = themeName(state.display.themeSetId),
                 aiConfigured = state.ai.isConfigured,
+                changeCount = state.changes.size,
                 onBack = { nav.pop() },
                 onAppearance = { nav.push(Screen.Appearance) },
                 onAiSettings = { nav.push(Screen.AiSettings) },
@@ -310,7 +329,22 @@ private fun ReadyContent(
                 onGlass = viewModel::setGlassEffects,
                 onAiSuggest = viewModel::setAiSuggest,
                 onBiometric = onBiometric,
+                onKeyOnDevice = viewModel::setKeyOnDeviceOnly,
+                onChangeLog = { nav.push(Screen.ChangeLog) },
                 onSignOut = { viewModel.signOut(); nav.resetTo(Screen.Vault) },
+            )
+
+            Screen.ChangeLog -> ChangeLogScreen(
+                changes = state.changes,
+                onBack = { nav.pop() },
+            )
+
+            Screen.SyncConflicts -> SyncConflictScreen(
+                conflicts = viewModel.syncConflicts(),
+                onBack = { nav.pop() },
+                onResolve = { conflict, takeRemote ->
+                    viewModel.resolveConflict(conflict, takeRemote)
+                },
             )
 
             Screen.Appearance -> AppearanceScreen(
@@ -344,6 +378,7 @@ private fun ReadyContent(
                 onRefresh = viewModel::refreshDriveBackup,
                 onBackup = viewModel::createBackup,
                 onRestore = viewModel::restoreBackup,
+                onRestorePrevious = viewModel::restorePreviousBackup,
                 onOpenLink = onOpenLink,
             )
 

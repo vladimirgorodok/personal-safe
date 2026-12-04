@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,7 +22,9 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Shield
@@ -48,9 +51,12 @@ import ru.opencode.safe.BuildConfig
 import ru.opencode.safe.data.settings.DisplaySettings
 import ru.opencode.safe.data.model.UserProfile
 import ru.opencode.safe.ui.components.GlassCard
+import ru.opencode.safe.ui.components.contentWidth
+import ru.opencode.safe.ui.components.rememberWindowWidth
 import ru.opencode.safe.ui.components.ProfileAvatar
 import ru.opencode.safe.ui.components.SafeTopBar
 import ru.opencode.safe.ui.components.SectionTitle
+import ru.opencode.safe.ui.components.horizontalPadding
 
 @Composable
 fun SettingsScreen(
@@ -58,6 +64,7 @@ fun SettingsScreen(
     display: DisplaySettings,
     themeName: String,
     aiConfigured: Boolean,
+    changeCount: Int = 0,
     onBack: () -> Unit,
     onAppearance: () -> Unit,
     onAiSettings: () -> Unit,
@@ -66,12 +73,20 @@ fun SettingsScreen(
     onGlass: (Boolean) -> Unit,
     onAiSuggest: (Boolean) -> Unit,
     onBiometric: (Boolean) -> Unit,
+    onKeyOnDevice: (Boolean) -> Unit = {},
+    onChangeLog: () -> Unit = {},
     onSignOut: () -> Unit,
 ) {
     Scaffold(containerColor = Color.Transparent) { padding ->
+        val windowWidth = rememberWindowWidth()
+        val hPad = windowWidth.horizontalPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 40.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .contentWidth(windowWidth),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 4.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { SafeTopBar("Настройки", onBack = onBack) }
@@ -112,7 +127,20 @@ fun SettingsScreen(
             item { SectionTitle("Безопасность", Modifier.padding(top = 6.dp)) }
             item {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    SwitchRow(Icons.Rounded.Fingerprint, "Вход по биометрии", "Отпечаток или лицо при запуске", display.biometricLock, onBiometric)
+                    Column {
+                        SwitchRow(Icons.Rounded.Fingerprint, "Вход по биометрии", "Отпечаток или лицо при запуске", display.biometricLock, onBiometric)
+                        SwitchRow(
+                            Icons.Rounded.Lock,
+                            "Ключ копии только на этом устройстве",
+                            if (display.keyOnDeviceOnly) {
+                                "Копия шифруется ключом устройства — перенос на новое устройство потребует фразу"
+                            } else {
+                                "Ключ лежит рядом с копией в Drive — перенос без фразы, но копию защищает пароль Google"
+                            },
+                            display.keyOnDeviceOnly,
+                            onKeyOnDevice,
+                        )
+                    }
                 }
             }
             item {
@@ -121,6 +149,15 @@ fun SettingsScreen(
                         Icons.Rounded.CloudUpload,
                         "Резервная копия",
                         "Сохранить сейф в Google Drive и восстановить на другом устройстве",
+                    )
+                }
+            }
+            item {
+                GlassCard(modifier = Modifier.fillMaxWidth(), onClick = onChangeLog) {
+                    SettingRow(
+                        Icons.Rounded.History,
+                        "История изменений",
+                        if (changeCount > 0) "Записей в журнале: $changeCount" else "Кто и что менял в сейфе",
                     )
                 }
             }

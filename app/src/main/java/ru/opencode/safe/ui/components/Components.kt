@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -30,15 +29,16 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Pin
-import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,8 +77,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ru.opencode.safe.data.model.Category
 import ru.opencode.safe.data.model.CategoryType
+import ru.opencode.safe.data.model.Defaults
 import ru.opencode.safe.data.model.SecretLink
 import ru.opencode.safe.data.model.UserProfile
+import ru.opencode.safe.data.icons.BrandLogos
 import ru.opencode.safe.ui.theme.LocalThemeSet
 import ru.opencode.safe.ui.theme.LocalUiOpacity
 import java.io.File
@@ -92,13 +94,13 @@ fun typeIcon(type: CategoryType): ImageVector = when (type) {
     CategoryType.API_KEY -> Icons.Rounded.Code
     CategoryType.ID_CARD -> Icons.Rounded.Badge
     CategoryType.BANK_CARD -> Icons.Rounded.CreditCard
-    CategoryType.PASSPORT -> Icons.Rounded.MenuBook
+    CategoryType.PASSPORT -> Icons.AutoMirrored.Rounded.MenuBook
     CategoryType.ACCOUNT -> Icons.Rounded.Person
     CategoryType.WIFI -> Icons.Rounded.Wifi
     CategoryType.PIN -> Icons.Rounded.Pin
     CategoryType.LICENSE -> Icons.Rounded.Description
     CategoryType.CERTIFICATE -> Icons.Rounded.Verified
-    CategoryType.NOTE -> Icons.Rounded.StickyNote2
+    CategoryType.NOTE -> Icons.AutoMirrored.Rounded.StickyNote2
     CategoryType.OTHER -> Icons.Rounded.Folder
 }
 
@@ -131,7 +133,15 @@ fun GlassCard(
 ) {
     val shape = RoundedCornerShape(24.dp)
     val opacity = LocalUiOpacity.current
-    val baseAlpha = if (MaterialTheme.colorScheme.background.luminanceIsDark()) 0.06f else 0.75f
+    val dark = MaterialTheme.colorScheme.background.luminanceIsDark()
+    // Без стеклянных эффектов карточка плотная, с ними — полупрозрачная.
+    // На AMOLED (чистый чёрный) полупрозрачная карточка почти не видна,
+    // поэтому там она чуть плотнее.
+    val baseAlpha = when {
+        !opacity.glass -> 1f
+        dark -> if (MaterialTheme.colorScheme.background == Color.Black) 0.10f else 0.06f
+        else -> 0.75f
+    }
     val base = Color.White.copy(alpha = (baseAlpha * opacity.card).coerceIn(0f, 1f))
     Surface(
         modifier = modifier
@@ -186,6 +196,67 @@ fun CategoryAvatar(category: Category, size: Dp = 48.dp) {
             contentAlignment = Alignment.Center,
         ) {
             Icon(typeIcon(category.type), contentDescription = category.name, tint = Color.White, modifier = Modifier.size(size * 0.5f))
+        }
+    }
+}
+
+/**
+ * Логотип бренда.
+ *
+ * Показывается в карточке секрета и в строке списка: по нему сразу видно, чей это
+ * ключ, без открытия записи. Знак берётся из локального набора (всегда есть и всегда
+ * чёткий), а если бренда в наборе нет — из кэша файлов, найденного в интернете.
+ */
+@Composable
+fun BrandLogoIcon(
+    domain: String?,
+    name: String?,
+    modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+    iconFile: String? = null,
+) {
+    val dir = LocalIconDir.current
+    val local = BrandLogos.forDomain(domain)
+    val path = remember(iconFile, dir) {
+        iconFile?.let { n -> dir?.let { File(it, n).absolutePath } }
+    }
+    val bitmap = rememberFileBitmap(path)
+
+    when {
+        local != null -> {
+            val painter = androidx.compose.ui.res.painterResource(local.resId)
+            Icon(
+                painter = painter,
+                contentDescription = name ?: domain,
+                modifier = modifier.size(size),
+            )
+        }
+
+        bitmap != null -> {
+            Image(
+                bitmap = bitmap,
+                contentDescription = name ?: domain,
+                contentScale = ContentScale.Fit,
+                modifier = modifier.size(size),
+            )
+        }
+
+        else -> {
+            val shape = RoundedCornerShape(size * 0.32f)
+            Box(
+                modifier = modifier
+                    .size(size)
+                    .clip(shape)
+                    .background(seedBrush(Defaults.seedFor(name ?: domain ?: "?"))),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    initialsOf(name ?: domain ?: "?"),
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
         }
     }
 }
@@ -416,10 +487,17 @@ fun CollapsibleSection(
     }
 }
 
+/**
+ * Маска секрета для показа в списке.
+ *
+ * В списке показываем только длину: раньше были видны первые четыре и последние два
+ * символа, а для токенов и паролей это уже половина секрета — её мог прочитать
+ * человек рядом.
+ */
 fun mask(value: String): String {
     if (value.isBlank()) return ""
     if (value.length <= 6) return "•".repeat(value.length)
-    return value.take(4) + "•".repeat(minOf(14, value.length - 6)) + value.takeLast(2)
+    return "•".repeat(minOf(12, value.length - 2))
 }
 
 @Composable
@@ -447,7 +525,7 @@ fun DetailExpander(
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Rounded.Article, null, tint = MaterialTheme.colorScheme.primary)
+            Icon(Icons.AutoMirrored.Rounded.Article, null, tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(10.dp))
             Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             Text(if (expanded) "Свернуть" else "Подробно", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
@@ -476,7 +554,7 @@ fun DetailExpander(
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Rounded.Article, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Rounded.Article, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(link.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)

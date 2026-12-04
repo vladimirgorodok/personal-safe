@@ -134,6 +134,15 @@ object ThemeSets {
             glow = Color(0xFF22FF88),
         ),
         set(
+            // AMOLED: чистый чёрный фон — на OLED-экранах пикели не горят,
+            // а контраст с белым текстом максимальный.
+            "amoled", "AMOLED", "Чёрный фон, максимальный контраст",
+            darkColors = listOf(Color(0xFF7C5CFF), Color(0xFF22D3EE), Color(0xFFFF7AD9), Color(0xFF000000), Color(0xFF08080F), Color(0xFF141420)),
+            lightColors = listOf(Color(0xFF6A4DE0), Color(0xFF0891B2), Color(0xFFC026D3), Color(0xFFF5F6FF), Color(0xFFFFFFFF), Color(0xFFE7E9F7)),
+            gradient = listOf(Color(0xFF7C5CFF), Color(0xFF22D3EE), Color(0xFF1A0A2E)),
+            glow = Color(0xFF7C5CFF),
+        ),
+        set(
             "lavender", "Лаванда", "Мягкий фиолетовый туман",
             darkColors = listOf(Color(0xFFC4B5FD), Color(0xFFA5B4FC), Color(0xFFF0ABFC), Color(0xFF0D0A1A), Color(0xFF161128), Color(0xFF26203F)),
             lightColors = listOf(Color(0xFF7C3AED), Color(0xFF4F46E5), Color(0xFFDB2777), Color(0xFFF8F6FF), Color(0xFFFFFFFF), Color(0xFFEAE4FB)),
@@ -142,7 +151,16 @@ object ThemeSets {
         ),
     ).toMap()
 
+    /**
+     * Все наборы тем — по одному на тему, в тёмном варианте.
+     *
+     * Раньше здесь отдавались только тёмные палитры, поэтому в подборке светлые темы
+     * выглядели точно так же, как тёмные, и выбрать их было невозможно.
+     */
     val all: List<ThemeSet> = registry.values.map { it.first }
+
+    /** Светлые варианты всех тем — для превью в настройках оформления. */
+    val allLight: List<ThemeSet> = registry.values.map { it.second }
 
     fun light(id: String): ThemeSet = (registry[id] ?: registry.getValue("aurora")).second
     fun dark(id: String): ThemeSet = (registry[id] ?: registry.getValue("aurora")).first

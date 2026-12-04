@@ -10,6 +10,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Секреты не должны попадать на снимок экрана или в список недавних приложений.
+        ScreenGuard.secure(this)
         setContent { AppRoot() }
     }
 }

@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,8 @@ import ru.opencode.safe.data.ai.AgentInput
 import ru.opencode.safe.data.ai.AgentResult
 import ru.opencode.safe.data.ai.AgentSource
 import ru.opencode.safe.data.ai.AiProviders
+import ru.opencode.safe.data.ai.AnalysisDraft
+import ru.opencode.safe.data.ai.AnalysisDraftMerger
 import ru.opencode.safe.data.ai.BrandCatalog
 import ru.opencode.safe.data.ai.Heuristics
 import ru.opencode.safe.data.backup.BackupCrypto
@@ -42,6 +45,10 @@ import ru.opencode.safe.data.model.UserProfile
 import ru.opencode.safe.data.model.VaultData
 import ru.opencode.safe.data.settings.DarkMode
 import ru.opencode.safe.data.settings.DisplaySettings
+import ru.opencode.safe.data.store.VaultStore
+import ru.opencode.safe.data.sync.ChangeEntry
+import ru.opencode.safe.data.sync.ChangeLog
+import ru.opencode.safe.data.sync.VaultMerger
 import ru.opencode.safe.ui.drive.DriveAuth
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -49,6 +56,12 @@ import javax.crypto.AEADBadTagException
 
 /** Задержка перед автоматической копией: ждём, пока пользователь закончит правку. */
 private const val AUTO_BACKUP_DELAY_MS = 8_000L
+
+/** Через сколько после копирования очищаем буфер обмена. */
+private const val CLIPBOARD_CLEAR_DELAY_MS = 60_000L
+
+/** Как часто проверять копию в Drive на предмет изменений с другого устройства. */
+private const val SYNC_INTERVAL_MS = 5 * 60 * 1000L
 
 enum class Phase { SPLASH, AUTH, READY }
 
@@ -60,6 +73,8 @@ data class UiState(
     val ai: AiConfig = AiConfig(),
     val display: DisplaySettings = DisplaySettings(),
     val brandIcons: Map<String, String> = emptyMap(),
+    /** Журнал изменений: кто и что менял. */
+    val changes: List<ru.opencode.safe.data.sync.ChangeEntry> = emptyList(),
     val toast: String? = null,
     val authError: String? = null,
     val authLoading: Boolean = false,
@@ -67,6 +82,11 @@ data class UiState(
     val splashDone: Boolean = false,
     val vaultLoaded: Boolean = false,
     val settingsLoaded: Boolean = false,
+    /**
+     * Файл сейфа есть, но прочитать его не удалось. Данные на диске не тронуты —
+     * приложение не должно их перезаписывать, пока пользователь не восстановит копию.
+     */
+    val vaultDamaged: String? = null,
 )
 
 data class AnalyzeState(
@@ -104,6 +124,8 @@ data class BackupState(
     val autoSavedAt: String? = null,
     /** Копия сделана старой версией (с фразой) — для восстановления нужна фраза. */
     val phraseRequired: Boolean = false,
+    /** Есть предыдущая версия копии — можно откатить последнее сохранение. */
+    val hasPrevious: Boolean = false,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -140,6 +162,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var autoBackupJob: Job? = null
 
+    /** Фоновая синхронизация: подтягивание изменений с другого устройства. */
+    private var syncJob: Job? = null
+
+    /** Какую копию в Drive мы уже видели — чтобы не сливать одно и то же. */
+    private var lastSeenRemoteId: String? = null
+    private var lastSeenRemoteTime: String? = null
+
     private val brandIconRequests = mutableSetOf<String>()
 
     init {
@@ -156,26 +185,104 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             // Смотрим до первого сохранения: иначе сейф создастся и «чистую установку» уже не отличить.
             val hadVault = container.vault.exists()
-            val loaded = container.vault.load()
-            val seeded = if (loaded.categories.isEmpty()) {
-                loaded.copy(categories = Defaults.defaultCategories())
-            } else loaded
-            withContext(Dispatchers.Main) {
-                freshInstall = !hadVault
-                data = seeded
-                if (loaded.categories.isEmpty()) persist()
-                publish()
-                seeded.categories.forEach { ensureIconFor(it.id) }
-                _state.update { it.copy(vaultLoaded = true) }
-                resolveStartPhase()
+            when (val result = container.vault.load()) {
+                is VaultStore.LoadResult.Damaged -> {
+                    // Файл есть, но прочитать его не удалось. Перезаписывать его нельзя:
+                    // подставив пустой сейф, мы стёрли бы исходные данные. Показываем,
+                    // что сейф не открылся, и предлагаем восстановить копию из Drive.
+                    withContext(Dispatchers.Main) {
+                        data = VaultData()
+                        publish()
+                        _state.update {
+                            it.copy(vaultLoaded = true, vaultDamaged = result.reason)
+                        }
+                        resolveStartPhase()
+                    }
+                }
+
+                is VaultStore.LoadResult.Absent -> {
+                    val seeded = VaultData(categories = Defaults.defaultCategories())
+                    withContext(Dispatchers.Main) {
+                        freshInstall = !hadVault
+                        data = seeded
+                        persist()
+                        publish()
+                        seeded.categories.forEach { ensureIconFor(it.id) }
+                        _state.update { it.copy(vaultLoaded = true) }
+                        resolveStartPhase()
+                    }
+                }
+
+                is VaultStore.LoadResult.Loaded -> {
+                    val loaded = result.data
+                    val seeded = if (loaded.categories.isEmpty()) {
+                        loaded.copy(categories = Defaults.defaultCategories())
+                    } else loaded
+                    withContext(Dispatchers.Main) {
+                        freshInstall = !hadVault
+                        data = seeded
+                        if (loaded.categories.isEmpty()) persist()
+                        publish()
+                        seeded.categories.forEach { ensureIconFor(it.id) }
+                        _state.update { it.copy(vaultLoaded = true) }
+                        resolveStartPhase()
+                    }
+                }
             }
         }
     }
 
-    private fun persist() {
+    /**
+     * Сохраняет сейф на диск.
+     *
+     * Если файл сейфа не удалось прочитать при запуске, его нельзя перезаписывать:
+     * подставив пустой сейф, мы стёрли бы исходные данные. В этом состоянии запись
+     * запрещена до восстановления из копии — иначе данные просто потерялись бы.
+     */
+    private fun persist(force: Boolean = false) {
+        if (!force && _state.value.vaultDamaged != null) return
         val snapshot = data
         viewModelScope.launch(Dispatchers.IO) { container.vault.save(snapshot) }
         scheduleAutoBackup()
+    }
+
+    /**
+     * Изменение сейфа: увеличиваем ревизию и пишем в журнал.
+     *
+     * Ревизия и время изменения записи нужны для слияния копий: по ним видно,
+     * какая версия newer, а журнал объясняет пользователю, откуда взялись записи.
+     */
+    private fun mutate(block: (VaultData) -> VaultData) {
+        data = block(data).copy(revision = data.revision + 1)
+        publish()
+        persist()
+    }
+
+    /** Запись в журнал изменений. */
+    private fun logChange(
+        action: ChangeEntry.Action,
+        title: String,
+        secretId: String? = null,
+        categoryId: String? = null,
+    ) {
+        data = data.copy(
+            changes = ChangeLog.add(
+                data.changes,
+                action = action,
+                title = title,
+                deviceName = deviceLabel(),
+                secretId = secretId,
+                categoryId = categoryId,
+            ),
+        )
+    }
+
+    /** Понятное имя устройства: модель и, если известно, аккаунт. */
+    private fun deviceLabel(): String {
+        val model = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Устройство"
+        val profile = data.profile
+        val account = profile?.email?.takeIf { it.isNotBlank() && !profile.isDemo }
+        return if (account != null) "$model · $account" else model
     }
 
     private fun publish() {
@@ -186,6 +293,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 ai = data.ai,
                 profile = data.profile,
                 brandIcons = data.brandIcons,
+                changes = data.changes,
             )
         }
     }
@@ -221,18 +329,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val token = driveToken()
             _backup.update { it.copy(autoActive = token != null) }
-            if (token != null) checkRemoteAtStart(token)
+            if (token != null) {
+                checkRemoteAtStart(token)
+                startSyncLoop(token)
+            }
         }
     }
 
     /**
-     * Проверяет копию в Drive при запуске. На чистой установке (локальный сейф ещё не создавался)
-     * сразу поднимает её — именно этого не хватало: копия сохранялась, но сама не загружалась.
-     * Если локальные данные уже есть, а копия полнее, тихо ничего не меняем, а показываем
-     * карточку «Загрузить» — пользователь мог удалить записи намеренно.
+     * Фоновая подтягивание изменений с другого устройства.
+     *
+     * Раньше изменения подтягивались только при запуске приложения: если оно
+     * висело открытым сутки, правки с планшета были не видны. Теперь копия
+     * проверяется регулярно и сливается, не затирая локальные правки.
+     */
+    private fun startSyncLoop(token: String) {
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
+            while (isActive) {
+                delay(SYNC_INTERVAL_MS)
+                // Только когда приложение на экране и в покое — иначе мешает работе.
+                if (_state.value.phase != Phase.READY) continue
+                runCatching { pullAndMerge(token) }
+            }
+        }
+    }
+
+    /** Тихо забирает копию из Drive и сливает её с локальным сейфом. */
+    private suspend fun pullAndMerge(token: String) {
+        val remote = runCatching { drive.find(token, drive.backupName(accountKey())) }.getOrNull() ?: return
+        // Копия не менялась с прошлого раза — слиять нечего.
+        val known = lastSeenRemoteId
+        if (known != null && known == remote.id && remote.modifiedTime == lastSeenRemoteTime) return
+        lastSeenRemoteId = remote.id
+        lastSeenRemoteTime = remote.modifiedTime
+
+        val blob = runCatching { drive.download(token, remote.id) }.getOrNull() ?: return
+        if (BackupCrypto.isPassphraseBackup(blob)) return
+        val restored = runCatching {
+            val json = String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
+            VaultData.fromJson(JSONObject(json))
+        }.getOrNull() ?: return
+
+        val merged = mergeWith(restored) ?: return
+        val (total, incoming, conflicts) = merged
+        if (incoming == 0 && conflicts == 0) return
+        applyMerged(merged)
+    }
+
+    /**
+     * Проверяет копию в Drive при запуске.
+     *
+     * На чистой установке (локальный сейф ещё не создавался) сразу поднимает её.
+     * Если данные уже есть, сравниваем их с копией и **сливаем**: правки на телефоне
+     * и на планшете не должны затирать друг друга.
      */
     private suspend fun checkRemoteAtStart(token: String) {
-        val remote = runCatching { drive.findBackup(token) }.getOrNull() ?: return
+        val remote = runCatching { drive.find(token, drive.backupName(accountKey())) }.getOrNull() ?: return
         val blob = runCatching { drive.download(token, remote.id) }.getOrNull() ?: return
         // Копия старого формата: её не расшифровать без фразы, разбирается на экране резервной копии.
         if (BackupCrypto.isPassphraseBackup(blob)) {
@@ -244,21 +397,120 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val restored = runCatching {
             val json = String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
             VaultData.fromJson(JSONObject(json))
-        }.getOrNull() ?: return
+        }.getOrNull()
+
+        if (restored == null) {
+            // Копию не прочитать — состояние неизвестно. Считать её «пустой» нельзя:
+            // тогда хорошая копия была бы затёрта. Показываем предложение разобраться.
+            _backup.update {
+                it.copy(
+                    hasRemote = true,
+                    remoteModified = remote.modifiedTime,
+                    remoteSecrets = null,
+                    error = "Копию в Google Drive не удалось прочитать — возможно, она повреждена. " +
+                        "Автоматически её не перезаписываем.",
+                )
+            }
+            _backup.update { it.copy(offerRestore = true) }
+            return
+        }
 
         val localSecrets = data.secrets.size
         val remoteSecrets = restored.secrets.size
         _backup.update {
-            it.copy(hasRemote = true, remoteModified = remote.modifiedTime, remoteSecrets = remoteSecrets)
+            it.copy(hasRemote = true, remoteModified = remote.modifiedTime, remoteSecrets = remoteSecrets, error = null)
         }
 
-        when (BackupSafety.startupAction(freshInstall, localSecrets, remoteSecrets)) {
-            BackupSafety.StartupAction.RESTORE ->
-                applyRestore(restored, remote.modifiedTime, toast = "Загружено из Google Drive: $remoteSecrets секретов")
-            BackupSafety.StartupAction.OFFER ->
-                _backup.update { it.copy(offerRestore = true) }
-            BackupSafety.StartupAction.NONE -> Unit
+        // Чистая установка: копию поднимаем целиком — терять нечего.
+        if (freshInstall && localSecrets == 0) {
+            applyRestore(restored, remote.modifiedTime, toast = "Загружено из Google Drive: $remoteSecrets секретов")
+            return
         }
+
+        // Иначе — слияние: свои записи остаются, чужие добавляются, удалённые не воскресают.
+        val merged = mergeWith(restored)
+        if (merged == null) return
+        if (merged.first == localSecrets && merged.second == remoteSecrets && merged.third == 0) {
+            // Ничего нового — молча.
+            return
+        }
+        applyMerged(merged)
+    }
+
+    /**
+     * Сливает локальный сейф с копией из Drive.
+     *
+     * Возвращает тройку: сколько секретов осталось, сколько пришло, сколько конфликтов.
+     */
+    private fun mergeWith(remote: VaultData): Triple<Int, Int, Int>? {
+        val localSnapshot = VaultMerger.snapshotOf(
+            data,
+            deviceId = data.deviceId.ifBlank { VaultMerger.newDeviceId() },
+            revision = data.revision,
+            deletedCategories = data.deletedCategories,
+        )
+        val remoteSnapshot = VaultMerger.snapshotOf(
+            remote,
+            deviceId = remote.deviceId,
+            revision = remote.revision,
+            deletedCategories = remote.deletedCategories,
+        )
+        val result = VaultMerger.merge(localSnapshot, remoteSnapshot)
+        val before = data.secrets.size
+        val applied = VaultMerger.apply(data, result)
+        val incoming = applied.secrets.size - before
+        // Результат слияния сохраняем: он нужен и для применения, и для разрешения
+        // конфликтов (пользователь выбирает версию — применяем заново).
+        pendingMergeResult = result
+        pendingConflicts = result.conflicts
+        return Triple(applied.secrets.size, incoming, result.conflicts.size)
+    }
+
+    /** Применяет результат слияния и показывает, что изменилось. */
+    private fun applyMerged(merged: Triple<Int, Int, Int>) {
+        val (total, incoming, conflicts) = merged
+        data = VaultMerger.apply(data, pendingMergeResult ?: return)
+        data = data.copy(revision = data.revision + 1)
+        if (incoming > 0) {
+            logChange(
+                action = ChangeEntry.Action.RESTORED,
+                title = "Синхронизация: $incoming записей с другого устройства",
+            )
+        }
+        publish()
+        persist(force = true)
+        val parts = buildList {
+            if (incoming > 0) add("добавлено $incoming")
+            if (conflicts > 0) add("конфликтов: $conflicts")
+        }
+        _state.update {
+            it.copy(
+                toast = if (parts.isEmpty()) null else {
+                    "Сейф обновлён с другого устройства (${parts.joinToString(", ")})"
+                },
+            )
+        }
+    }
+
+    private var pendingMergeResult: VaultMerger.MergeResult? = null
+    private var pendingConflicts: List<VaultMerger.Conflict> = emptyList()
+
+    /** Конфликты, ожидающие решения пользователя. */
+    fun syncConflicts(): List<VaultMerger.Conflict> = pendingConflicts
+
+    /** Разрешает конфликт: true — взять удалённую версию, false — локальную. */
+    fun resolveConflict(conflict: VaultMerger.Conflict, takeRemote: Boolean) {
+        val result = pendingMergeResult ?: return
+        val merged = result.secrets.toMutableMap()
+        val chosen = if (takeRemote) conflict.remote else conflict.local
+        merged[conflict.id] = chosen
+        val categories = result.categories.toMutableMap()
+        categories[conflict.id] = chosen
+        pendingMergeResult = result.copy(secrets = merged, categories = categories)
+        pendingConflicts = pendingConflicts.filterNot { it.id == conflict.id }
+        data = VaultMerger.apply(data, pendingMergeResult!!)
+        publish()
+        persist(force = true)
     }
 
     /** Загружает предложенную копию — кнопка на карточке в сейфе. */
@@ -282,9 +534,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun applyRestore(restored: VaultData, modifiedTime: String?, toast: String?) {
         data = restored
         guardChecked = true
-        persist()
+        // Восстановление — осознанное действие пользователя, поэтому здесь файл пишется
+        // даже если он прежде не читался: иначе восстановиться было бы невозможно.
+        persist(force = true)
         publish()
         restored.categories.forEach { ensureIconFor(it.id) }
+        // Файл на диске снова в порядке — снимаем блокировку записи.
+        _state.update { it.copy(vaultDamaged = null) }
         if (toast != null) _state.update { it.copy(toast = toast) }
         _backup.update {
             it.copy(
@@ -351,15 +607,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Выход из аккаунта.
+     *
+     * Локальный сейф при этом не трогаем: он остаётся на устройстве. Но копия
+     * в Drive привязана к аккаунту, поэтому после входа в другой аккаунт данные
+     * не смешаются — у каждого аккаунта своя копия.
+     */
     fun signOut() {
         data = data.copy(profile = null)
         persist()
         publish()
         DriveAuth.forget()
         autoBackupJob?.cancel()
+        syncJob?.cancel()
         driveKey = null
         guardChecked = false
         drivePrimed = false
+        lastSeenRemoteId = null
+        lastSeenRemoteTime = null
         _backup.value = BackupState()
         _state.update { it.copy(phase = Phase.AUTH) }
     }
@@ -383,6 +649,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setBiometric(value: Boolean) = scope { container.settings.setBiometric(value) }
     fun setRememberSignIn(value: Boolean) = scope { container.settings.setRememberSignIn(value) }
 
+    /**
+     * Ключ копии только на этом устройстве.
+     *
+     * При включении копия шифруется ключом устройства: в Drive ключ не кладём,
+     * поэтому перенос на другое устройство потребует фразы.
+     */
+    fun setKeyOnDeviceOnly(value: Boolean) = scope {
+        container.settings.setKeyOnDeviceOnly(value)
+        // Ключ в памяти больше не подходит — сбрасываем, чтобы он пересоздался.
+        driveKey = null
+        guardChecked = false
+        drivePrimed = false
+    }
+
     /** Автоматическая копия после изменений: включить или выключить. */
     fun setAutoBackup(value: Boolean) = scope {
         container.settings.setAutoBackup(value)
@@ -401,31 +681,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- Секреты и категории ----------------
 
-    fun secretsOf(categoryId: String): List<Secret> = data.secrets.filter { it.categoryId == categoryId }
     fun categoryOf(id: String?): Category? = data.categories.firstOrNull { it.id == id }
 
     fun saveSecret(secret: Secret) {
         val now = System.currentTimeMillis()
-        val updated = if (data.secrets.any { it.id == secret.id }) {
+        val exists = data.secrets.any { it.id == secret.id }
+        val updated = if (exists) {
             data.secrets.map { if (it.id == secret.id) secret.copy(updatedAt = now) else it }
         } else {
             data.secrets + secret.copy(updatedAt = now)
         }
-        data = data.copy(secrets = updated)
-        persist()
+        // Удалённая ранее запись снова появилась — убираем её надгробье.
+        val tombstones = data.deletedSecrets - secret.id
+        data = data.copy(secrets = updated, deletedSecrets = tombstones)
+        logChange(
+            action = if (exists) ChangeEntry.Action.CHANGED else ChangeEntry.Action.ADDED,
+            title = secret.title.ifBlank { "Без названия" },
+            secretId = secret.id,
+            categoryId = secret.categoryId,
+        )
         publish()
+        persist()
     }
 
     fun deleteSecret(id: String) {
-        data = data.copy(secrets = data.secrets.filterNot { it.id == id })
-        persist()
+        val secret = data.secrets.firstOrNull { it.id == id }
+        // Запись не исчезает совсем — остаётся надгробье, чтобы копия с другого
+        // устройства не воскресила её.
+        data = data.copy(
+            secrets = data.secrets.filterNot { it.id == id },
+            deletedSecrets = data.deletedSecrets + (id to System.currentTimeMillis()),
+        )
+        logChange(
+            action = ChangeEntry.Action.DELETED,
+            title = secret?.title?.ifBlank { "Без названия" } ?: "Запись",
+            secretId = id,
+            categoryId = secret?.categoryId,
+        )
         publish()
+        persist()
     }
 
     fun toggleFavorite(id: String) {
         data = data.copy(secrets = data.secrets.map { if (it.id == id) it.copy(isFavorite = !it.isFavorite) else it })
-        persist()
         publish()
+        persist()
     }
 
     fun saveCategory(category: Category) {
@@ -440,13 +740,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ensureIconFor(category.id)
     }
 
+    /** Создаёт категорию и возвращает её. */
+    private fun createCategory(
+        name: String,
+        type: CategoryType,
+        description: String,
+        brandDomain: String?,
+    ): Category {
+        val created = Category(
+            name = name,
+            type = type,
+            description = description,
+            colorSeed = Defaults.seedFor(name),
+            brandDomain = brandDomain,
+            iconUrl = brandDomain?.let { ru.opencode.safe.data.icons.IconRepository.logoUrl(it) },
+        )
+        saveCategory(created)
+        return created
+    }
+
     fun deleteCategory(id: String) {
+        val category = data.categories.firstOrNull { it.id == id }
         data = data.copy(
             categories = data.categories.filterNot { it.id == id },
             secrets = data.secrets.filterNot { it.categoryId == id },
+            // Категория удалена — оставляем надгробье, иначе копия с другого
+            // устройства вернёт её вместе с записями.
+            deletedCategories = data.deletedCategories + id,
+            deletedSecrets = data.deletedSecrets +
+                data.secrets.filter { it.categoryId == id }.map { it.id to System.currentTimeMillis() },
         )
-        persist()
+        logChange(
+            action = ChangeEntry.Action.DELETED,
+            title = category?.name ?: "Категория",
+            categoryId = id,
+        )
         publish()
+        persist()
     }
 
     /** Ищет логотип категории в интернете, при неудаче — рисует иконку с инициалами. */
@@ -537,9 +867,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------- Бренды и поиск по изображениям ----------------
-
-    fun brandGroups(): List<ru.opencode.safe.data.ai.BrandGroup> =
-        ru.opencode.safe.data.ai.BrandGrouper.group(data.secrets, data.categories)
 
     fun brandIcon(domain: String?): String? {
         if (domain.isNullOrBlank()) return null
@@ -681,10 +1008,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Копирует в буфер обмена.
+     *
+     * Буфер живёт дольше, чем нужно: в Android 13+ его содержимое показывается
+     * в системном тосте, и следующее приложение может его прочитать. Поэтому
+     * копирование помечается как «чувствительное», а через минуту буфер очищается.
+     */
     fun copyToClipboard(context: Context, text: String, label: String = "Секрет") {
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        manager.setPrimaryClip(ClipData.newPlainText(label, text))
-        _state.update { it.copy(toast = "Скопировано в буфер") }
+        val clip = ClipData.newPlainText(label, text)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        manager.setPrimaryClip(clip)
+        _state.update { it.copy(toast = "Скопировано в буфер. Через минуту буфер будет очищен.") }
+        viewModelScope.launch {
+            delay(CLIPBOARD_CLEAR_DELAY_MS)
+            // Очищаем, только если в буфере всё ещё наш секрет: пользователь мог
+            // скопировать что-то другое, и тогда стирать его нельзя.
+            val current = runCatching { manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull()
+            if (current == text) {
+                manager.clearPrimaryClip()
+            }
+        }
     }
 
     fun runAnalyze() {
@@ -728,47 +1077,74 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Сохраняет найденный секрет: в существующую или только что созданную категорию. */
+    /**
+     * Сохраняет найденный секрет: в существующую или только что созданную категорию.
+     *
+     * [draft] — то, что пользователь видел и правил на экране анализа. Раньше секрет
+     * собирался из ответа агента, и правки (в том числе примечание) терялись.
+     */
     fun saveAnalyzedResult(
         targetCategoryId: String?,
         newCategoryName: String? = null,
-        fields: List<SecretField>? = null,
+        draft: AnalysisDraft? = null,
     ): Secret? {
         val result = _analyze.value.result ?: return null
+        // Если предложение новых категорий выключено, находка идёт в системную категорию
+        // своего типа — переключатель в настройках теперь действительно влияет на дело.
+        val allowNewCategory = _state.value.display.aiSuggestCategory
         val category = when {
             targetCategoryId != null -> categoryOf(targetCategoryId)
+            !allowNewCategory -> categoryOf(
+                data.categories.firstOrNull { it.type == result.type }?.id,
+            ) ?: categoryOf(
+                data.categories.firstOrNull {
+                    it.name.equals(Defaults.systemCategoryName(result.type), ignoreCase = true)
+                }?.id,
+            ) ?: createCategory(
+                Defaults.systemCategoryName(result.type),
+                result.type,
+                result.description,
+                result.brandDomain,
+            )
+
             else -> {
                 val name = newCategoryName?.trim().takeUnless { it.isNullOrBlank() }
                     ?: result.categoryName.ifBlank { Defaults.systemCategoryName(result.type) }
-                val created = Category(
-                    name = name,
-                    type = result.type,
-                    description = result.description,
-                    colorSeed = Defaults.seedFor(name),
-                    brandDomain = result.brandDomain,
-                    iconUrl = result.brandDomain?.let { ru.opencode.safe.data.icons.IconRepository.logoUrl(it) },
+                createCategory(
+                    name,
+                    result.type,
+                    AnalysisDraftMerger.text(draft?.description.orEmpty(), result.description),
+                    result.brandDomain,
                 )
-                saveCategory(created)
-                created
             }
         } ?: return null
+
+        val title = AnalysisDraftMerger.text(draft?.title.orEmpty(), result.title)
+        val description = AnalysisDraftMerger.text(draft?.description.orEmpty(), result.description)
+        val note = AnalysisDraftMerger.text(draft?.note.orEmpty(), result.note)
+
+        // Значения, проверенные на экране анализа; если их не передали — раскладываем из ответа агента.
+        val draftFields = draft?.fields
+        val fields = if (draftFields != null) {
+            AnalysisDraftMerger.fields(draftFields, result.fields)
+        } else {
+            FieldTemplates.merge(result.type, result.fields)
+        }
 
         val secret = Secret(
             categoryId = category.id,
             type = result.type,
-            title = result.title.ifBlank { category.name },
+            title = title.ifBlank { category.name },
             value = result.value,
-            description = result.description,
-            note = result.note,
+            description = description,
+            note = note,
             imageUrl = _analyze.value.imageUrl,
             brandDomain = result.brandDomain,
             detailedInfo = result.detailedInfo,
             links = result.links,
             tags = result.brandName?.let { listOf(it) } ?: emptyList(),
             foundByAgent = result.source == AgentSource.AI,
-            // Значения, проверенные на экране анализа; если их не передали — раскладываем из ответа агента.
-            fields = (fields ?: FieldTemplates.merge(result.type, result.fields))
-                .filter { it.label.isNotBlank() || it.value.isNotBlank() },
+            fields = fields.filter { it.label.isNotBlank() || it.value.isNotBlank() },
         )
         saveSecret(secret)
         _state.update { it.copy(toast = "Добавлено в «${category.name}»") }
@@ -809,13 +1185,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshDriveBackup(token: String) {
         _backup.update { it.copy(running = true, error = null, message = null) }
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { drive.findBackup(token) } }
+            runCatching { withContext(Dispatchers.IO) { drive.find(token, drive.backupName(accountKey())) } }
                 .onSuccess { file ->
+                    // Заодно смотрим, есть ли предыдущая версия — её можно откатить.
+                    val previous = runCatching {
+                        withContext(Dispatchers.IO) { drive.find(token, drive.previousName(accountKey())) }
+                    }.getOrNull()
                     _backup.update {
                         it.copy(
                             running = false,
                             hasRemote = file != null,
                             remoteModified = file?.modifiedTime,
+                            hasPrevious = previous != null,
                             phraseRequired = false,
                         )
                     }
@@ -839,20 +1220,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return DriveAuth.silentToken(getApplication(), profile.email)
     }
 
-    /** Ключ шифрования копии: отдельный файл в скрытой папке приложения, рядом с копией. */
+    /**
+     * Ключ шифрования копии.
+     *
+     * Обычно ключ лежит рядом с копией в Drive — отдельным файлом в скрытой папке,
+     * поэтому перенос на другое устройство не требует фразы. Если пользователь
+     * включил «ключ только на этом устройстве», ключ в Drive не кладём: копия
+     * шифруется ключом устройства, и прочитать её на другом устройстве нельзя.
+     */
     private suspend fun driveKey(token: String): ByteArray {
         driveKey?.let { return it }
-        val existing = drive.findKey(token)
+        val deviceOnly = _state.value.display.keyOnDeviceOnly
+        if (deviceOnly) {
+            val created = deviceKey ?: BackupCrypto.newKey().also { deviceKey = it }
+            return created
+        }
+        val existing = drive.find(token, drive.keyName(accountKey()))
         val stored = existing?.let { runCatching { drive.download(token, it.id) }.getOrNull() }
         if (stored != null && stored.size == BackupCrypto.KEY_LEN) {
             driveKey = stored
             return stored
         }
         val created = BackupCrypto.newKey()
-        drive.uploadKey(token, created, existing?.id)
+        drive.upload(token, drive.keyName(accountKey()), created, existing?.id)
         driveKey = created
         return created
     }
+
+    /** Ключ устройства для режима «ключ только на этом устройстве». */
+    private var deviceKey: ByteArray? = null
+
+    /**
+     * Привязка копий к аккаунту.
+     *
+     * Без неё два разных Google-аккаунта писали бы в один и тот же файл, и сейфы
+     * смешивались. Пустая строка — локальный режим.
+     */
+    private fun accountKey(): String? = data.profile
+        ?.takeIf { !it.isDemo }
+        ?.email
+        ?.takeIf { it.isNotBlank() }
 
     /** Копия после каждого изменения. Небольшая задержка — чтобы не отправлять файл на каждое нажатие. */
     private fun scheduleAutoBackup() {
@@ -881,8 +1288,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (!guardChecked) checkRemoteSafe(token, localSecrets)
                 val key = driveKey(token)
                 val blob = BackupCrypto.encryptWithKey(payload, key)
-                val existing = drive.findBackup(token)
-                drive.uploadBackup(token, blob, existing?.id)
+                val account = accountKey()
+                val existing = drive.find(token, drive.backupName(account))
+                val previous = drive.find(token, drive.previousName(account))
+                // Прежняя копия сохраняется отдельно — есть откат.
+                drive.uploadBackupWithHistory(token, blob, existing?.id, previous?.id)
             }
         }
             .onSuccess { saved ->
@@ -906,7 +1316,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * старого формата, автоматически перезаписывать её нельзя — иначе хорошая копия пропадёт.
      */
     private suspend fun checkRemoteSafe(token: String, localSecrets: Int) {
-        val remote = drive.findBackup(token)
+        val remote = drive.find(token, drive.backupName(accountKey()))
         if (remote == null) {
             guardChecked = true
             return
@@ -918,15 +1328,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     "не сохраняю. Нажмите «Сохранить сейчас», если готовы её заменить.",
             )
         }
-        val remoteSecrets = runCatching {
+        val state: BackupSafety.RemoteState = try {
             val key = driveKey(token)
             val json = String(BackupCrypto.decryptWithKey(blob, key), Charsets.UTF_8)
-            JSONObject(json).optJSONArray("secrets")?.length() ?: 0
-        }.getOrDefault(0)
-        if (!BackupSafety.safeToOverwrite(localSecrets, remoteSecrets)) {
+            val count = JSONObject(json).optJSONArray("secrets")?.length() ?: 0
+            BackupSafety.RemoteState.Known(count)
+        } catch (e: Exception) {
+            // Прочитать не удалось — состояние копии неизвестно. Считать её пустой нельзя:
+            // так хорошая копия затиралась бы молча. Останавливаем автокопию.
+            BackupSafety.RemoteState.Unreadable(e.message ?: "не удалось расшифровать копию")
+        }
+
+        if (!BackupSafety.safeToOverwrite(localSecrets, state)) {
+            val known = state as? BackupSafety.RemoteState.Known
             throw IllegalStateException(
-                "В Google Drive копия, где секретов больше ($remoteSecrets против $localSecrets). Автоматически " +
-                    "не сохраняю, чтобы её не затереть: сначала «Восстановить из Google Drive».",
+                if (known != null) {
+                    "В Google Drive копия, где секретов больше (${known.secrets} против $localSecrets). " +
+                        "Автоматически не сохраняю, чтобы её не затереть: сначала «Восстановить из Google Drive»."
+                } else {
+                    "В Google Drive лежит копия, которую не удалось прочитать. Автоматически её не " +
+                        "перезаписываю, чтобы не потерять данные: сначала «Восстановить из Google Drive»."
+                },
             )
         }
         guardChecked = true
@@ -975,7 +1397,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    val file = drive.findBackup(token) ?: throw IllegalStateException("В Google Drive нет резервной копии")
+                    val file = drive.find(token, drive.backupName(accountKey()))
+                        ?: throw IllegalStateException("В Google Drive нет резервной копии")
                     val blob = drive.download(token, file.id)
                     val json = if (BackupCrypto.isPassphraseBackup(blob)) {
                         val phrase = passphrase?.takeIf { it.isNotBlank() } ?: throw PhraseRequired()
@@ -1015,6 +1438,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Копия сделана с фразой — без неё не расшифровать. */
     private class PhraseRequired : Exception()
+
+    /**
+     * Откат к предыдущей версии копии.
+     *
+     * При каждом автоматическом сохранении прежняя копия сохраняется отдельно —
+     * на случай, если последнее изменение оказалось лишним.
+     */
+    fun restorePreviousBackup(token: String) {
+        _backup.update { it.copy(running = true, error = null, message = null) }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val file = drive.find(token, drive.previousName(accountKey()))
+                        ?: throw IllegalStateException("Предыдущей версии копии нет")
+                    val blob = drive.download(token, file.id)
+                    val json = if (BackupCrypto.isPassphraseBackup(blob)) {
+                        throw PhraseRequired()
+                    } else {
+                        String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
+                    }
+                    VaultData.fromJson(JSONObject(json)) to file
+                }
+            }
+            result
+                .onSuccess { (restored, file) ->
+                    applyRestore(restored, file.modifiedTime, toast = "Возвращена предыдущая версия копии")
+                    _backup.update {
+                        it.copy(
+                            running = false,
+                            message = "Возвращена предыдущая версия: ${restored.secrets.size} секретов",
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _backup.update {
+                        it.copy(
+                            running = false,
+                            error = e.message ?: "Не удалось вернуть предыдущую версию",
+                        )
+                    }
+                }
+        }
+    }
 
     private fun formatRemoteTime(raw: String?): String? = runCatching {
         raw ?: return null

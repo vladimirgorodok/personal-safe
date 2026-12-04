@@ -106,14 +106,42 @@ data class VaultData(
     val profile: UserProfile? = null,
     /** Кэш иконок брендов: домен -> имя файла в filesDir/icons. */
     val brandIcons: Map<String, String> = emptyMap(),
+    /** Идентификатор устройства: нужно, чтобы понимать, чьи изменения пришли. */
+    val deviceId: String = "",
+    /** Номер ревизии сейфа: растёт при каждом изменении. */
+    val revision: Long = 0L,
+    /** Журнал изменений: кто и что менял. */
+    val changes: List<ru.opencode.safe.data.sync.ChangeEntry> = emptyList(),
+    /** Удалённые категории — «надгробья», чтобы удаление не отменилось копией. */
+    val deletedCategories: Set<String> = emptySet(),
+    /** Удалённые секреты — то же самое для записей. */
+    val deletedSecrets: Map<String, Long> = emptyMap(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
-        put("version", 1)
+        put("version", 2)
         put("ai", aiToJson(ai))
         profile?.let { put("profile", profileToJson(it)) }
         put("categories", JSONArray().apply { categories.forEach { put(categoryToJson(it)) } })
         put("secrets", JSONArray().apply { secrets.forEach { put(secretToJson(it)) } })
         put("brandIcons", JSONObject().apply { brandIcons.forEach { (k, v) -> put(k, v) } })
+        if (deviceId.isNotBlank()) put("deviceId", deviceId)
+        put("revision", revision)
+        put("changes", JSONArray().apply {
+            changes.forEach {
+                put(
+                    JSONObject()
+                        .put("id", it.id)
+                        .put("secretId", it.secretId ?: JSONObject.NULL)
+                        .put("categoryId", it.categoryId ?: JSONObject.NULL)
+                        .put("action", it.action.name)
+                        .put("title", it.title)
+                        .put("deviceName", it.deviceName)
+                        .put("at", it.at),
+                )
+            }
+        })
+        put("deletedCategories", JSONArray().apply { deletedCategories.forEach { put(it) } })
+        put("deletedSecrets", JSONObject().apply { deletedSecrets.forEach { (k, v) -> put(k, v) } })
     }
 
     companion object {
@@ -125,7 +153,37 @@ data class VaultData(
             val brandIcons = json.optJSONObject("brandIcons")?.let { obj ->
                 buildMap { obj.keys().forEach { key -> obj.optString(key).ifBlank { null }?.let { put(key, it) } } }
             } ?: emptyMap()
-            return VaultData(categories, secrets, ai, profile, brandIcons)
+            val changes = json.optJSONArray("changes").mapObj { obj ->
+                ru.opencode.safe.data.sync.ChangeEntry(
+                    id = obj.optString("id"),
+                    secretId = obj.optString("secretId").ifBlank { null },
+                    categoryId = obj.optString("categoryId").ifBlank { null },
+                    action = runCatching {
+                        ru.opencode.safe.data.sync.ChangeEntry.Action.valueOf(obj.optString("action"))
+                    }.getOrDefault(ru.opencode.safe.data.sync.ChangeEntry.Action.CHANGED),
+                    title = obj.optString("title"),
+                    deviceName = obj.optString("deviceName"),
+                    at = obj.optLong("at"),
+                )
+            }
+            val deletedCategories = json.optJSONArray("deletedCategories")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).ifBlank { null } }.toSet()
+            } ?: emptySet()
+            val deletedSecrets = json.optJSONObject("deletedSecrets")?.let { obj ->
+                buildMap { obj.keys().forEach { key -> put(key, obj.optLong(key)) } }
+            } ?: emptyMap()
+            return VaultData(
+                categories = categories,
+                secrets = secrets,
+                ai = ai,
+                profile = profile,
+                brandIcons = brandIcons,
+                deviceId = json.optString("deviceId"),
+                revision = json.optLong("revision"),
+                changes = changes,
+                deletedCategories = deletedCategories,
+                deletedSecrets = deletedSecrets,
+            )
         }
     }
 }

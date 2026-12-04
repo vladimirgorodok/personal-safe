@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
@@ -55,7 +57,10 @@ import kotlinx.coroutines.launch
 import ru.opencode.safe.data.backup.DriveErrors
 import ru.opencode.safe.ui.BackupState
 import ru.opencode.safe.ui.components.GlassCard
+import ru.opencode.safe.ui.components.contentWidth
+import ru.opencode.safe.ui.components.rememberWindowWidth
 import ru.opencode.safe.ui.components.SafeTopBar
+import ru.opencode.safe.ui.components.horizontalPadding
 import ru.opencode.safe.ui.drive.DriveAuth
 
 /**
@@ -76,6 +81,7 @@ fun BackupScreen(
     onRefresh: (String) -> Unit,
     onBackup: (String) -> Unit,
     onRestore: (String, String?) -> Unit,
+    onRestorePrevious: (String) -> Unit = {},
     onOpenLink: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -137,9 +143,15 @@ fun BackupScreen(
     }
 
     Scaffold(containerColor = Color.Transparent) { padding ->
+        val windowWidth = rememberWindowWidth()
+        val hPad = windowWidth.horizontalPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 40.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .contentWidth(windowWidth),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 4.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
@@ -281,6 +293,23 @@ fun BackupScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (state.hasPrevious) {
+                        OutlinedButton(
+                            onClick = { withToken { token -> onRestorePrevious(token) } },
+                            enabled = !state.running,
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Icon(Icons.Rounded.History, null, Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text("Вернуть предыдущую версию")
+                        }
+                        Text(
+                            "Копия, которая была до последнего сохранения — на случай, если последнее оказалось лишним.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Безопасность важнее мелких предупреждений о стиле. -->
+    <issue id="MissingPermission" severity="error" />
+    <issue id="ShowToast" severity="warning" />
+    <issue id="HardcodedText" severity="warning" />
+    <issue id="ObsoleteSdkInt" severity="warning" />
+</lint>

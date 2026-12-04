@@ -71,4 +71,105 @@ class BackupSafetyTest {
             BackupSafety.startupAction(freshInstall = true, localSecrets = 0, remoteSecrets = -1),
         )
     }
+
+    // ---------- копия, которую не удалось прочитать ----------
+
+    @Test
+    fun `непрочитанную копию перезаписывать нельзя`() {
+        // Раньше ошибка расшифровки считалась «0 секретов» — и хорошая копия затиралась.
+        assertFalse(
+            BackupSafety.safeToOverwrite(
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Unreadable("неверный ключ"),
+            ),
+        )
+    }
+
+    @Test
+    fun `непрочитанная копия даже при пустом локальном сейфе не затирается`() {
+        assertFalse(
+            BackupSafety.safeToOverwrite(
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Unreadable("повреждена"),
+            ),
+        )
+    }
+
+    @Test
+    fun `отсутствующая копия не мешает записи`() {
+        assertTrue(
+            BackupSafety.safeToOverwrite(
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Absent,
+            ),
+        )
+    }
+
+    @Test
+    fun `прочитанная копия проверяется как раньше`() {
+        assertFalse(
+            BackupSafety.safeToOverwrite(
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Known(12),
+            ),
+        )
+        assertTrue(
+            BackupSafety.safeToOverwrite(
+                localSecrets = 9,
+                remote = BackupSafety.RemoteState.Known(4),
+            ),
+        )
+    }
+
+    @Test
+    fun `непрочитанная копия при запуске — предлагаем разобраться`() {
+        assertEquals(
+            BackupSafety.StartupAction.OFFER,
+            BackupSafety.startupAction(
+                freshInstall = true,
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Unreadable("повреждена"),
+            ),
+        )
+        assertEquals(
+            BackupSafety.StartupAction.OFFER,
+            BackupSafety.startupAction(
+                freshInstall = false,
+                localSecrets = 5,
+                remote = BackupSafety.RemoteState.Unreadable("повреждена"),
+            ),
+        )
+    }
+
+    @Test
+    fun `отсутствующая копия при запуске — ничего не делаем`() {
+        assertEquals(
+            BackupSafety.StartupAction.NONE,
+            BackupSafety.startupAction(
+                freshInstall = true,
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Absent,
+            ),
+        )
+    }
+
+    @Test
+    fun `прочитанная копия при запуске решает как раньше`() {
+        assertEquals(
+            BackupSafety.StartupAction.RESTORE,
+            BackupSafety.startupAction(
+                freshInstall = true,
+                localSecrets = 0,
+                remote = BackupSafety.RemoteState.Known(12),
+            ),
+        )
+        assertEquals(
+            BackupSafety.StartupAction.NONE,
+            BackupSafety.startupAction(
+                freshInstall = false,
+                localSecrets = 9,
+                remote = BackupSafety.RemoteState.Known(4),
+            ),
+        )
+    }
 }

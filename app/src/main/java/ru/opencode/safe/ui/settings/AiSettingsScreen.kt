@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -57,9 +58,12 @@ import ru.opencode.safe.data.ai.AiKeyFormat
 import ru.opencode.safe.data.model.AiConfig
 import ru.opencode.safe.ui.components.CollapsibleSection
 import ru.opencode.safe.ui.components.GlassCard
+import ru.opencode.safe.ui.components.contentWidth
+import ru.opencode.safe.ui.components.rememberWindowWidth
 import ru.opencode.safe.data.ai.AiProviders
 import ru.opencode.safe.ui.components.ModelPickerDialog
 import ru.opencode.safe.ui.components.SafeTopBar
+import ru.opencode.safe.ui.components.horizontalPadding
 
 @Composable
 fun AiSettingsScreen(
@@ -134,9 +138,15 @@ fun AiSettingsScreen(
             }
         },
     ) { padding ->
+        val windowWidth = rememberWindowWidth()
+        val hPad = windowWidth.horizontalPadding()
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 24.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .contentWidth(windowWidth),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { SafeTopBar("ИИ-агент", onBack = onBack, subtitle = if (apiKey.isBlank()) "Ключ не подключён" else "Готов к работе") }

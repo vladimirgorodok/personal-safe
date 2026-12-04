@@ -17,10 +17,37 @@ data class DriveFile(val id: String, val name: String, val modifiedTime: String?
  */
 class DriveBackupClient(private val http: OkHttpClient) {
 
-    fun findBackup(token: String): DriveFile? = find(token, FILE_NAME)
+    fun findBackup(token: String): DriveFile? = find(token, backupName())
 
     /** Ключ шифрования автоматической копии — лежит рядом с копией, отдельным файлом. */
     fun findKey(token: String): DriveFile? = find(token, KEY_NAME)
+
+    /**
+     * Копия, предыдущая версия — для отката.
+     *
+     * Нужна, чтобы можно было вернуться назад, если новое состояние сейфа
+     * оказалось неудачным.
+     */
+    fun findPrevious(token: String): DriveFile? = find(token, previousName())
+
+    /**
+     * Имя файла копии.
+     *
+     * В имя входит адрес аккаунта: два разных Google-аккаунта должны хранить
+     * разные сейфы, а не смешивать их в одном файле.
+     */
+    fun backupName(account: String? = null): String =
+        if (account.isNullOrBlank()) FILE_NAME else "${FILE_NAME_BASE}_${sanitizeAccount(account)}"
+
+    fun previousName(account: String? = null): String =
+        if (account.isNullOrBlank()) PREVIOUS_NAME else "${PREVIOUS_NAME_BASE}_${sanitizeAccount(account)}"
+
+    /** Имя файла ключа — тоже привязано к аккаунту. */
+    fun keyName(account: String? = null): String =
+        if (account.isNullOrBlank()) KEY_NAME else "${KEY_NAME_BASE}_${sanitizeAccount(account)}"
+
+    private fun sanitizeAccount(account: String): String =
+        account.trim().lowercase().replace(Regex("[^a-z0-9._-]"), "_").take(40)
 
     fun find(token: String, name: String): DriveFile? {
         val json = JSONObject(get(token, listUrl()))
@@ -35,10 +62,26 @@ class DriveBackupClient(private val http: OkHttpClient) {
     }
 
     fun uploadBackup(token: String, bytes: ByteArray, existingId: String?): DriveFile =
-        upload(token, FILE_NAME, bytes, existingId)
+        upload(token, backupName(), bytes, existingId)
 
     fun uploadKey(token: String, bytes: ByteArray, existingId: String?): DriveFile =
         upload(token, KEY_NAME, bytes, existingId)
+
+    /**
+     * Загружает копию, предыдущую версию сохраняя отдельно.
+     *
+     * Старая копия не пропадает: её можно восстановить, если новая оказалась хуже.
+     */
+    fun uploadBackupWithHistory(token: String, bytes: ByteArray, existingId: String?, previousId: String?): DriveFile {
+        // Прежнюю копию сохраняем под другим именем, чтобы был откат.
+        if (existingId != null) {
+            runCatching {
+                val old = download(token, existingId)
+                upload(token, previousName(), old, previousId)
+            }
+        }
+        return upload(token, backupName(), bytes, existingId)
+    }
 
     fun upload(token: String, name: String, bytes: ByteArray, existingId: String?): DriveFile {
         val media = bytes.toRequestBody(OCTET_STREAM)
@@ -108,10 +151,16 @@ class DriveBackupClient(private val http: OkHttpClient) {
     )
 
     companion object {
-        const val FILE_NAME = "personal-safe-backup.bin"
+        const val FILE_NAME_BASE = "personal-safe-backup.bin"
+        const val PREVIOUS_NAME_BASE = "personal-safe-backup.prev.bin"
 
         /** Ключ шифрования автоматической копии. Лежит в той же скрытой папке приложения. */
-        const val KEY_NAME = "personal-safe-backup.key"
+        const val KEY_NAME_BASE = "personal-safe-backup.key"
+
+        /** Имя файла копии по умолчанию (без привязки к аккаунту). */
+        const val FILE_NAME = FILE_NAME_BASE
+        const val PREVIOUS_NAME = PREVIOUS_NAME_BASE
+        const val KEY_NAME = KEY_NAME_BASE
 
         /**
          * Список файлов в скрытой папке приложения. В Drive API v3 она называется

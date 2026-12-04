@@ -28,6 +28,7 @@ class SettingsRepository(private val context: Context) {
         val BIOMETRIC = booleanPreferencesKey("biometric_lock")
         val REMEMBER_SIGN_IN = booleanPreferencesKey("remember_sign_in")
         val AUTO_BACKUP = booleanPreferencesKey("auto_backup")
+        val KEY_ON_DEVICE = booleanPreferencesKey("key_on_device_only")
         val ONBOARDED = booleanPreferencesKey("onboarded")
     }
 
@@ -46,6 +47,7 @@ class SettingsRepository(private val context: Context) {
             biometricLock = p[Keys.BIOMETRIC] ?: false,
             rememberSignIn = p[Keys.REMEMBER_SIGN_IN] ?: true,
             autoBackup = p[Keys.AUTO_BACKUP] ?: true,
+            keyOnDeviceOnly = p[Keys.KEY_ON_DEVICE] ?: false,
             onboarded = p[Keys.ONBOARDED] ?: false,
         )
     }
@@ -63,5 +65,6 @@ class SettingsRepository(private val context: Context) {
     suspend fun setBiometric(value: Boolean) = context.settingsDataStore.edit { it[Keys.BIOMETRIC] = value }
     suspend fun setRememberSignIn(value: Boolean) = context.settingsDataStore.edit { it[Keys.REMEMBER_SIGN_IN] = value }
     suspend fun setAutoBackup(value: Boolean) = context.settingsDataStore.edit { it[Keys.AUTO_BACKUP] = value }
+    suspend fun setKeyOnDeviceOnly(value: Boolean) = context.settingsDataStore.edit { it[Keys.KEY_ON_DEVICE] = value }
     suspend fun setOnboarded(value: Boolean) = context.settingsDataStore.edit { it[Keys.ONBOARDED] = value }
 }

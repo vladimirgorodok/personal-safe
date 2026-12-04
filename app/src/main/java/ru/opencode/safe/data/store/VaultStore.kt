@@ -14,9 +14,35 @@ class VaultStore(
     private val crypto: KeystoreCrypto,
 ) {
 
-    fun load(): VaultData {
-        val text = crypto.readText(file) ?: return VaultData()
-        return runCatching { VaultData.fromJson(JSONObject(text)) }.getOrElse { VaultData() }
+    /**
+     * Что удалось прочитать из файла сейфа.
+     *
+     * Различать «файла нет» и «файл не расшифровался» обязательно: раньше оба случая
+     * возвращали пустой сейф, и пустой сейф тут же записывался поверх исходного файла —
+     * так одна ошибка расшифровки стирала все секреты устройства.
+     */
+    sealed interface LoadResult {
+        /** Файла ещё нет — чистая установка. */
+        data object Absent : LoadResult
+
+        /** Файл прочитан и разобран. */
+        data class Loaded(val data: VaultData) : LoadResult
+
+        /** Файл есть, но прочитать его не удалось. Данные на диске не тронуты. */
+        data class Damaged(val reason: String) : LoadResult
+    }
+
+    fun load(): LoadResult {
+        val text = try {
+            crypto.readText(file) ?: return LoadResult.Absent
+        } catch (e: Exception) {
+            return LoadResult.Damaged(e.message ?: "не удалось расшифровать файл сейфа")
+        }
+        return try {
+            LoadResult.Loaded(VaultData.fromJson(JSONObject(text)))
+        } catch (e: Exception) {
+            LoadResult.Damaged(e.message ?: "файл сейфа повреждён")
+        }
     }
 
     /** Создавался ли сейф на этом устройстве хоть раз: отличает чистую установку от пустого сейфа. */

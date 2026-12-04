@@ -21,6 +21,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,17 +46,18 @@ fun LockScreen(
     onFallback: () -> Unit,
 ) {
     val theme = LocalThemeSet.current
+    var failed by remember { mutableStateOf(false) }
 
     fun authenticate() {
         val act = activity
         if (act == null) {
-            onFallback()
+            failed = true
             return
         }
         val manager = BiometricManager.from(act)
         val canAuth = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
         if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            onFallback()
+            failed = true
             return
         }
         val prompt = BiometricPrompt(
@@ -62,6 +67,16 @@ fun LockScreen(
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     onUnlocked()
                 }
+
+                override fun onAuthenticationError(code: Int, message: CharSequence) {
+                    // Отмена — не ошибка, ждём следующего нажатия.
+                    // Остальное (неудача, аппарат не готов) — показываем подсказку.
+                    if (code != BiometricPrompt.ERROR_USER_CANCELED &&
+                        code != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        failed = true
+                    }
+                }
             },
         )
         val info = BiometricPrompt.PromptInfo.Builder()
@@ -70,7 +85,7 @@ fun LockScreen(
             .setNegativeButtonText("Отмена")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
-        runCatching { prompt.authenticate(info) }.onFailure { onFallback() }
+        runCatching { prompt.authenticate(info) }.onFailure { failed = true }
     }
 
     LaunchedEffect(Unit) { authenticate() }
@@ -105,7 +120,15 @@ fun LockScreen(
                 Spacer(Modifier.height(0.dp))
                 Text("  Разблокировать", fontWeight = FontWeight.SemiBold)
             }
-            TextButton(onClick = onFallback) { Text("Войти по-другому") }
+            if (failed) {
+                Text(
+                    "Не удалось подтвердить личность. Проверьте, что биометрия включена в системе, " +
+                        "и попробуйте ещё раз. Пока подтверждения нет, сейф остаётся закрытым.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
     }
 }
