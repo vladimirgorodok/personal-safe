@@ -18,6 +18,8 @@ output-metadata.json
 *.jks
 *.keystore
 keystore.properties
+keystore/
+KEYSTORE-INFO.txt
 *.pepk
 .dev.vars
 .env

@@ -357,7 +357,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Тихо забирает копию из Drive и сливает её с локальным сейфом. */
     private suspend fun pullAndMerge(token: String) {
-        val remote = runCatching { drive.find(token, drive.backupName(accountKey())) }.getOrNull() ?: return
+        val remote = runCatching { drive.findBackupAny(token, accountKey()) }.getOrNull() ?: return
         // Копия не менялась с прошлого раза — слиять нечего.
         val known = lastSeenRemoteId
         if (known != null && known == remote.id && remote.modifiedTime == lastSeenRemoteTime) return
@@ -366,14 +366,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val blob = runCatching { drive.download(token, remote.id) }.getOrNull() ?: return
         if (BackupCrypto.isPassphraseBackup(blob)) return
-        val restored = runCatching {
-            val json = String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
-            VaultData.fromJson(JSONObject(json))
-        }.getOrNull() ?: return
+        // Перебираем известные ключи: копия могла быть зашифрована прежним.
+        val restored = decryptVault(blob, token) ?: return
 
         val merged = mergeWith(restored) ?: return
         val (total, incoming, conflicts) = merged
-        if (incoming == 0 && conflicts == 0) return
+        // Настройки ИИ тоже могли обновиться — тогда слияние нужно применить,
+        // даже если секретов не прибавилось.
+        val aiChanged = restored.aiUpdatedAt > data.aiUpdatedAt
+        if (incoming == 0 && conflicts == 0 && !aiChanged) return
         applyMerged(merged)
     }
 
@@ -385,7 +386,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * и на планшете не должны затирать друг друга.
      */
     private suspend fun checkRemoteAtStart(token: String) {
-        val remote = runCatching { drive.find(token, drive.backupName(accountKey())) }.getOrNull() ?: return
+        val remote = runCatching { drive.findBackupAny(token, accountKey()) }.getOrNull() ?: return
         val blob = runCatching { drive.download(token, remote.id) }.getOrNull() ?: return
         // Копия старого формата: её не расшифровать без фразы, разбирается на экране резервной копии.
         if (BackupCrypto.isPassphraseBackup(blob)) {
@@ -394,10 +395,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        val restored = runCatching {
-            val json = String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
-            VaultData.fromJson(JSONObject(json))
-        }.getOrNull()
+        val restored = decryptVault(blob, token)
 
         if (restored == null) {
             // Копию не прочитать — состояние неизвестно. Считать её «пустой» нельзя:
@@ -443,9 +441,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Возвращает тройку: сколько секретов осталось, сколько пришло, сколько конфликтов.
      */
     private fun mergeWith(remote: VaultData): Triple<Int, Int, Int>? {
+        // Идентификатор устройства создаётся один раз и сохраняется в сейфе,
+        // иначе каждое слияние считало бы устройство новым.
+        if (data.deviceId.isBlank()) {
+            data = data.copy(deviceId = VaultMerger.newDeviceId())
+        }
         val localSnapshot = VaultMerger.snapshotOf(
             data,
-            deviceId = data.deviceId.ifBlank { VaultMerger.newDeviceId() },
+            deviceId = data.deviceId,
             revision = data.revision,
             deletedCategories = data.deletedCategories,
         )
@@ -469,12 +472,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Применяет результат слияния и показывает, что изменилось. */
     private fun applyMerged(merged: Triple<Int, Int, Int>) {
         val (total, incoming, conflicts) = merged
-        data = VaultMerger.apply(data, pendingMergeResult ?: return)
+        val result = pendingMergeResult ?: return
+        val aiBefore = data.ai
+        data = VaultMerger.apply(data, result)
         data = data.copy(revision = data.revision + 1)
+        val aiReceived = data.ai != aiBefore
         if (incoming > 0) {
             logChange(
                 action = ChangeEntry.Action.RESTORED,
                 title = "Синхронизация: $incoming записей с другого устройства",
+            )
+        }
+        if (aiReceived) {
+            logChange(
+                action = ChangeEntry.Action.CHANGED,
+                title = "Настройки ИИ получены с другого устройства",
             )
         }
         publish()
@@ -482,6 +494,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val parts = buildList {
             if (incoming > 0) add("добавлено $incoming")
             if (conflicts > 0) add("конфликтов: $conflicts")
+            if (aiReceived) add("настройки ИИ")
         }
         _state.update {
             it.copy(
@@ -1154,7 +1167,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------- ИИ-настройки ----------------
 
     fun saveAiConfig(config: AiConfig) {
-        data = data.copy(ai = AiProviders.normalized(config))
+        // Отмечаем время изменения: настройки ИИ должны переезжать на другое
+        // устройство вместе с сейфом, и более свежие должны побеждать.
+        data = data.copy(
+            ai = AiProviders.normalized(config),
+            aiUpdatedAt = System.currentTimeMillis(),
+        )
         persist()
         publish()
     }
@@ -1185,11 +1203,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshDriveBackup(token: String) {
         _backup.update { it.copy(running = true, error = null, message = null) }
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { drive.find(token, drive.backupName(accountKey())) } }
+            runCatching { withContext(Dispatchers.IO) { drive.findBackupAny(token, accountKey()) } }
                 .onSuccess { file ->
                     // Заодно смотрим, есть ли предыдущая версия — её можно откатить.
                     val previous = runCatching {
-                        withContext(Dispatchers.IO) { drive.find(token, drive.previousName(accountKey())) }
+                        withContext(Dispatchers.IO) { drive.findPreviousAny(token, accountKey()) }
                     }.getOrNull()
                     _backup.update {
                         it.copy(
@@ -1228,23 +1246,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * включил «ключ только на этом устройстве», ключ в Drive не кладём: копия
      * шифруется ключом устройства, и прочитать её на другом устройстве нельзя.
      */
-    private suspend fun driveKey(token: String): ByteArray {
+    private suspend fun driveKey(token: String, create: Boolean = true): ByteArray? {
         driveKey?.let { return it }
         val deviceOnly = _state.value.display.keyOnDeviceOnly
         if (deviceOnly) {
             val created = deviceKey ?: BackupCrypto.newKey().also { deviceKey = it }
             return created
         }
-        val existing = drive.find(token, drive.keyName(accountKey()))
-        val stored = existing?.let { runCatching { drive.download(token, it.id) }.getOrNull() }
-        if (stored != null && stored.size == BackupCrypto.KEY_LEN) {
-            driveKey = stored
-            return stored
+        val candidates = driveKeys(token)
+        if (candidates.isNotEmpty()) {
+            driveKey = candidates.first()
+            return candidates.first()
         }
+        // Ключа нет. При чтении новый ключ не создаём: иначе он лёг бы рядом со
+        // старой копией, и копия стала бы нечитаемой уже навсегда.
+        if (!create) return null
         val created = BackupCrypto.newKey()
+        val existing = runCatching { drive.findKeyAny(token, accountKey()) }.getOrNull()
         drive.upload(token, drive.keyName(accountKey()), created, existing?.id)
         driveKey = created
         return created
+    }
+
+    /** Все подходящие ключи, от свежего к старому. */
+    private suspend fun driveKeys(token: String): List<ByteArray> {
+        val files = runCatching { drive.findAllKeys(token, accountKey()) }.getOrDefault(emptyList())
+        return files.mapNotNull { file ->
+            runCatching { drive.download(token, file.id) }.getOrNull()
+        }.filter { it.size == BackupCrypto.KEY_LEN }
+    }
+
+    /**
+     * Расшифровывает копию, перебирая все известные ключи.
+     *
+     * Ключ мог смениться (например, после обновления на другом устройстве),
+     * и копия зашифрована прежним — его тоже нужно попробовать.
+     */
+    private suspend fun decryptVault(blob: ByteArray, token: String): VaultData? {
+        val keys = driveKeys(token).ifEmpty {
+            listOfNotNull(driveKey(token, create = false))
+        }
+        for (key in keys) {
+            val json = runCatching {
+                String(BackupCrypto.decryptWithKey(blob, key), Charsets.UTF_8)
+            }.getOrNull() ?: continue
+            val data = runCatching { VaultData.fromJson(JSONObject(json)) }.getOrNull() ?: continue
+            // Запоминаем ключ, которым получилось, чтобы не перебирать в следующий раз.
+            driveKey = key
+            return data
+        }
+        return null
     }
 
     /** Ключ устройства для режима «ключ только на этом устройстве». */
@@ -1287,10 +1338,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) {
                 if (!guardChecked) checkRemoteSafe(token, localSecrets)
                 val key = driveKey(token)
+                    ?: throw IllegalStateException("Не удалось получить ключ копии")
                 val blob = BackupCrypto.encryptWithKey(payload, key)
                 val account = accountKey()
-                val existing = drive.find(token, drive.backupName(account))
-                val previous = drive.find(token, drive.previousName(account))
+                val existing = drive.findBackupAny(token, account)
+                val previous = drive.findPreviousAny(token, account)
                 // Прежняя копия сохраняется отдельно — есть откат.
                 drive.uploadBackupWithHistory(token, blob, existing?.id, previous?.id)
             }
@@ -1316,7 +1368,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * старого формата, автоматически перезаписывать её нельзя — иначе хорошая копия пропадёт.
      */
     private suspend fun checkRemoteSafe(token: String, localSecrets: Int) {
-        val remote = drive.find(token, drive.backupName(accountKey()))
+        val remote = drive.findBackupAny(token, accountKey())
         if (remote == null) {
             guardChecked = true
             return
@@ -1329,10 +1381,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         val state: BackupSafety.RemoteState = try {
-            val key = driveKey(token)
-            val json = String(BackupCrypto.decryptWithKey(blob, key), Charsets.UTF_8)
-            val count = JSONObject(json).optJSONArray("secrets")?.length() ?: 0
-            BackupSafety.RemoteState.Known(count)
+            val known = decryptVault(blob, token)
+            if (known != null) {
+                BackupSafety.RemoteState.Known(known.secrets.size)
+            } else {
+                throw IllegalStateException("не удалось расшифровать копию ни одним ключом")
+            }
         } catch (e: Exception) {
             // Прочитать не удалось — состояние копии неизвестно. Считать её пустой нельзя:
             // так хорошая копия затиралась бы молча. Останавливаем автокопию.
@@ -1363,8 +1417,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 withContext(Dispatchers.IO) {
                     val key = driveKey(token)
+                        ?: throw IllegalStateException("Не удалось получить ключ копии")
                     val blob = BackupCrypto.encryptWithKey(payload, key)
-                    val existing = drive.findBackup(token)
+                    val existing = drive.findBackupAny(token, accountKey())
                     drive.uploadBackup(token, blob, existing?.id)
                 }
             }
@@ -1397,16 +1452,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    val file = drive.find(token, drive.backupName(accountKey()))
+                    val file = drive.findBackupAny(token, accountKey())
                         ?: throw IllegalStateException("В Google Drive нет резервной копии")
                     val blob = drive.download(token, file.id)
-                    val json = if (BackupCrypto.isPassphraseBackup(blob)) {
+                    val restored = if (BackupCrypto.isPassphraseBackup(blob)) {
+                        // Старая копия: она шифровалась фразой, ключа рядом нет.
                         val phrase = passphrase?.takeIf { it.isNotBlank() } ?: throw PhraseRequired()
-                        String(BackupCrypto.decrypt(blob, phrase.toCharArray()), Charsets.UTF_8)
+                        val json = String(BackupCrypto.decrypt(blob, phrase.toCharArray()), Charsets.UTF_8)
+                        VaultData.fromJson(JSONObject(json))
                     } else {
-                        String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
+                        decryptVault(blob, token)
+                            ?: throw IllegalStateException("Ключ копии не найден — расшифровать её нельзя")
                     }
-                    VaultData.fromJson(JSONObject(json)) to file
+                    restored to file
                 }
             }
             result
@@ -1450,15 +1508,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    val file = drive.find(token, drive.previousName(accountKey()))
+                    val file = drive.findPreviousAny(token, accountKey())
                         ?: throw IllegalStateException("Предыдущей версии копии нет")
                     val blob = drive.download(token, file.id)
-                    val json = if (BackupCrypto.isPassphraseBackup(blob)) {
-                        throw PhraseRequired()
-                    } else {
-                        String(BackupCrypto.decryptWithKey(blob, driveKey(token)), Charsets.UTF_8)
-                    }
-                    VaultData.fromJson(JSONObject(json)) to file
+                    if (BackupCrypto.isPassphraseBackup(blob)) throw PhraseRequired()
+                    val restored = decryptVault(blob, token)
+                        ?: throw IllegalStateException("Ключ копии не найден — расшифровать её нельзя")
+                    restored to file
                 }
             }
             result

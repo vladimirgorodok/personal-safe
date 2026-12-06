@@ -192,9 +192,23 @@ fun BackupScreen(
                         }
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            if (state.hasRemote) "Копия есть на Google Диске" + (stamp?.let { " · $it" } ?: "")
-                            else "Копий пока нет",
+                            if (state.hasRemote) {
+                                buildString {
+                                    append("Копия есть на Google Диске")
+                                    stamp?.let { append(" · $it") }
+                                    state.remoteSecrets?.let { append(" · $it секретов") }
+                                }
+                            } else {
+                                "Копий пока нет"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        // Видно, с каким аккаунтом ищем копию: если вход выполнен
+                        // другим аккаунтом, копия «пропадает» именно поэтому.
+                        Text(
+                            "Поиск по аккаунту: ${accountEmail?.takeIf { it.isNotBlank() } ?: "локальный режим"}",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

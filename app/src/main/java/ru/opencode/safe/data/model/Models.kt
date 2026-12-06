@@ -116,6 +116,13 @@ data class VaultData(
     val deletedCategories: Set<String> = emptySet(),
     /** Удалённые секреты — то же самое для записей. */
     val deletedSecrets: Map<String, Long> = emptyMap(),
+    /**
+     * Время последнего изменения настроек ИИ.
+     *
+     * Нужно для слияния: настройки агента (провайдер, ключ, модель) тоже должны
+     * переезжать на другое устройство, и побеждать должна более свежая версия.
+     */
+    val aiUpdatedAt: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("version", 2)
@@ -142,6 +149,7 @@ data class VaultData(
         })
         put("deletedCategories", JSONArray().apply { deletedCategories.forEach { put(it) } })
         put("deletedSecrets", JSONObject().apply { deletedSecrets.forEach { (k, v) -> put(k, v) } })
+        put("aiUpdatedAt", aiUpdatedAt)
     }
 
     companion object {
@@ -183,6 +191,7 @@ data class VaultData(
                 changes = changes,
                 deletedCategories = deletedCategories,
                 deletedSecrets = deletedSecrets,
+                aiUpdatedAt = json.optLong("aiUpdatedAt"),
             )
         }
     }

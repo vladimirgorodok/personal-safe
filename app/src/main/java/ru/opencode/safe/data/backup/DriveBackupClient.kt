@@ -15,7 +15,7 @@ data class DriveFile(val id: String, val name: String, val modifiedTime: String?
  * Резервная копия в Google Drive через REST API. Файл лежит в скрытой папке приложения
  * (appDataFolder) — он не виден в «Моём диске» и доступен только этому приложению.
  */
-class DriveBackupClient(private val http: OkHttpClient) {
+class DriveBackupClient(private val http: OkHttpClient = OkHttpClient()) {
 
     fun findBackup(token: String): DriveFile? = find(token, backupName())
 
@@ -45,6 +45,69 @@ class DriveBackupClient(private val http: OkHttpClient) {
     /** Имя файла ключа — тоже привязано к аккаунту. */
     fun keyName(account: String? = null): String =
         if (account.isNullOrBlank()) KEY_NAME else "${KEY_NAME_BASE}_${sanitizeAccount(account)}"
+
+    /**
+     * Находит копию, учитывая прежние имена файлов.
+     *
+     * Раньше копия называлась просто `personal-safe-backup.bin`. Потом имя стало
+     * включать аккаунт, и старые копии перестали находиться: приложение показывало
+     * «копий нет». Здесь перебираем все известные имена и берём самый свежий файл.
+     */
+    fun findBackupAny(token: String, account: String? = null): DriveFile? {
+        val candidates = buildList {
+            add(backupName(account))
+            add(FILE_NAME)
+            if (!account.isNullOrBlank()) {
+                // Старые копии могли лежать под именем с другим написанием аккаунта.
+                add(legacyAccountName(account))
+            }
+        }.distinct()
+        return findNewest(token, candidates)
+    }
+
+    /** Ключ шифрования, с учётом прежнего имени файла. */
+    fun findKeyAny(token: String, account: String? = null): DriveFile? =
+        findAllKeys(token, account).firstOrNull()
+
+    /**
+     * Все файлы ключей, которые могут подойти.
+     *
+     * Ключей может оказаться несколько: например, после обновления устройство
+     * успело создать новый. Перебираем их от свежего к старому — иначе копия,
+     * зашифрованная прежним ключом, осталась бы нечитаемой.
+     */
+    fun findAllKeys(token: String, account: String? = null): List<DriveFile> {
+        val names = listOf(keyName(account), KEY_NAME).distinct()
+        val json = JSONObject(get(token, listUrl()))
+        val files = json.optJSONArray("files") ?: JSONArray()
+        return (0 until files.length())
+            .mapNotNull { files.optJSONObject(it) }
+            .map { toFile(it) }
+            .filter { it.name in names }
+            .sortedByDescending { it.modifiedTime ?: "" }
+    }
+
+    /** Предыдущая версия копии, с учётом прежних имён. */
+    fun findPreviousAny(token: String, account: String? = null): DriveFile? {
+        val candidates = buildList {
+            add(previousName(account))
+            add(PREVIOUS_NAME)
+        }.distinct()
+        return findNewest(token, candidates)
+    }
+
+    private fun legacyAccountName(account: String, base: String = FILE_NAME_BASE): String =
+        "${base}_${sanitizeAccount(account)}"
+
+    private fun findNewest(token: String, names: List<String>): DriveFile? {
+        val json = JSONObject(get(token, listUrl()))
+        val files = json.optJSONArray("files") ?: JSONArray()
+        return (0 until files.length())
+            .mapNotNull { files.optJSONObject(it) }
+            .map { toFile(it) }
+            .filter { it.name in names }
+            .maxByOrNull { it.modifiedTime ?: "" }
+    }
 
     private fun sanitizeAccount(account: String): String =
         account.trim().lowercase().replace(Regex("[^a-z0-9._-]"), "_").take(40)
@@ -161,6 +224,16 @@ class DriveBackupClient(private val http: OkHttpClient) {
         const val FILE_NAME = FILE_NAME_BASE
         const val PREVIOUS_NAME = PREVIOUS_NAME_BASE
         const val KEY_NAME = KEY_NAME_BASE
+
+        /**
+         * Имена, под которыми лежат копии, сделанные до 2.16.
+         *
+         * Их обязательно продолжать искать: иначе после обновления приложение
+         * сообщает «копий нет», хотя копия никуда не делась.
+         */
+        const val NAME_BACKUP = FILE_NAME_BASE
+        const val NAME_BACKUP_PREV = PREVIOUS_NAME_BASE
+        const val NAME_KEY = KEY_NAME_BASE
 
         /**
          * Список файлов в скрытой папке приложения. В Drive API v3 она называется

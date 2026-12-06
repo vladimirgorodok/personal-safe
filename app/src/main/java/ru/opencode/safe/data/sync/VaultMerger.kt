@@ -41,6 +41,9 @@ data class SyncSnapshot(
     val categories: Map<String, SyncRecord>,
     /** Удалённые категории. */
     val deletedCategories: Set<String> = emptySet(),
+    /** Настройки ИИ и время их изменения — тоже переезжают между устройствами. */
+    val ai: JSONObject? = null,
+    val aiUpdatedAt: Long = 0L,
 ) {
     val secretCount: Int get() = secrets.values.count { !it.deleted }
 }
@@ -59,6 +62,9 @@ object VaultMerger {
         val secrets: Map<String, SyncRecord>,
         val categories: Map<String, SyncRecord>,
         val deletedCategories: Set<String>,
+        /** Победившие настройки ИИ (более свежие) и их время. */
+        val ai: JSONObject? = null,
+        val aiUpdatedAt: Long = 0L,
         /** Конфликты: id записи и два варианта. */
         val conflicts: List<Conflict>,
     )
@@ -89,7 +95,19 @@ object VaultMerger {
         collectConflicts(local.secrets, remote.secrets, preferRemoteOnConflict, conflicts)
         collectConflicts(local.categories, remote.categories, preferRemoteOnConflict, conflicts)
 
-        return MergeResult(secrets, categories, deleted, conflicts)
+        // Настройки ИИ: побеждает более свежая версия. Пустые настройки никогда
+        // не затирают настроенные — иначе настройка «с чистого листа» на одном
+        // устройстве стёрла бы рабочий ключ на другом.
+        val ai = when {
+            remote.ai == null -> local.ai
+            local.ai == null -> remote.ai
+            !isAiConfigured(remote.ai) && isAiConfigured(local.ai) -> local.ai
+            remote.aiUpdatedAt > local.aiUpdatedAt -> remote.ai
+            else -> local.ai
+        }
+        val aiUpdatedAt = maxOf(local.aiUpdatedAt, remote.aiUpdatedAt)
+
+        return MergeResult(secrets, categories, deleted, ai, aiUpdatedAt, conflicts)
     }
 
     private fun mergeRecords(
@@ -156,7 +174,16 @@ object VaultMerger {
                 payload = categoryToJson(category),
             )
         }
-        return SyncSnapshot(deviceId, revision, System.currentTimeMillis(), secrets, categories, deletedCategories)
+        return SyncSnapshot(
+            deviceId = deviceId,
+            revision = revision,
+            updatedAt = System.currentTimeMillis(),
+            secrets = secrets,
+            categories = categories,
+            deletedCategories = deletedCategories,
+            ai = ru.opencode.safe.data.model.aiToJson(data.ai),
+            aiUpdatedAt = data.aiUpdatedAt,
+        )
     }
 
     /** Читает снимок из JSON (формат v2). */
@@ -185,6 +212,8 @@ object VaultMerger {
             secrets = secrets,
             categories = categories,
             deletedCategories = deleted,
+            ai = json.optJSONObject("ai"),
+            aiUpdatedAt = json.optLong("aiUpdatedAt"),
         )
     }
 
@@ -214,6 +243,8 @@ object VaultMerger {
         put("deletedCategories", JSONArray().apply {
             snapshot.deletedCategories.forEach { put(it) }
         })
+        snapshot.ai?.let { put("ai", it) }
+        put("aiUpdatedAt", snapshot.aiUpdatedAt)
     }
 
     private fun recordToJson(record: SyncRecord): JSONObject = JSONObject().apply {
@@ -306,11 +337,24 @@ object VaultMerger {
             tombstones.putIfAbsent(it.id, it.updatedAt)
         }
 
+        // Настройки ИИ: если в снимке более свежие — переносим их, чтобы на новом
+        // устройстве агент сразу работал с тем же провайдером и ключом.
+        val remoteAi = merged.ai
+        val ai = when {
+            remoteAi == null -> data.ai
+            // Пустые настройки не затирают рабочий ключ.
+            !isAiConfigured(remoteAi) && data.ai.isConfigured -> data.ai
+            merged.aiUpdatedAt >= data.aiUpdatedAt -> ru.opencode.safe.data.model.aiFromJson(remoteAi)
+            else -> data.ai
+        }
+
         return data.copy(
             categories = categories,
             secrets = secrets,
             deletedSecrets = tombstones,
             deletedCategories = merged.deletedCategories + data.deletedCategories,
+            ai = ai,
+            aiUpdatedAt = maxOf(data.aiUpdatedAt, merged.aiUpdatedAt),
         )
     }
 
@@ -357,6 +401,14 @@ object VaultMerger {
             isSystem = obj.optBoolean("isSystem"),
             createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
         )
+    }
+
+    /** Настроен ли агент: есть адрес, ключ и модель. */
+    fun isAiConfigured(ai: JSONObject?): Boolean {
+        if (ai == null) return false
+        return ai.optString("baseUrl").isNotBlank() &&
+            ai.optString("apiKey").isNotBlank() &&
+            ai.optString("model").isNotBlank()
     }
 
     /** Новый идентификатор устройства. */
