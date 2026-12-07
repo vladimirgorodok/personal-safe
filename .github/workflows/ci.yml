@@ -22,6 +22,13 @@ jobs:
 
       - name: Подготовить Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Установить нужные пакеты SDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
 
       - name: Собрать и прогнать тесты
         uses: gradle/actions/setup-gradle@v4
