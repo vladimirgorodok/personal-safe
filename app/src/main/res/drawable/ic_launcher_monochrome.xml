@@ -1,21 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-
-    <!-- дужка замка -->
-    <path
-        android:pathData="M38,54 L38,45 A16,16 0 0,1 70,45 L70,54"
-        android:strokeWidth="9"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:fillColor="#00000000" />
-
-    <!-- корпус с вырезанной замочной скважиной (evenOdd) -->
-    <path
-        android:fillType="evenOdd"
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M35,50 L73,50 A11,11 0 0,1 84,61 L84,71 A11,11 0 0,1 73,82 L35,82 A11,11 0 0,1 24,71 L24,61 A11,11 0 0,1 35,50 Z M54,64 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0 M51.5,69.6 L56.5,69.6 L58,79 L50,79 Z" />
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M54,22 L84,34 L81,62 C79,77 68,88 54,94 C40,88 29,77 27,62 L24,34 Z" />
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="6" android:pathData="M38,54 L38,45 A16,16 0 0,1 70,45 L70,54" />
+    <path android:fillColor="#FF000000" android:pathData="M35,50 L73,50 A11,11 0 0,1 84,61 L84,71 A11,11 0 0,1 73,82 L35,82 A11,11 0 0,1 24,71 L24,61 A11,11 0 0,1 35,50 Z" />
 </vector>
