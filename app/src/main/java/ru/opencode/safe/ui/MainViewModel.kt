@@ -1044,7 +1044,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // скопировать что-то другое, и тогда стирать его нельзя.
             val current = runCatching { manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull()
             if (current == text) {
-                manager.clearPrimaryClip()
+                // clearPrimaryClip() появился в API 28; на 26–27 просто затираем текст.
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    manager.clearPrimaryClip()
+                } else {
+                    manager.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
             }
         }
     }
