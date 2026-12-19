@@ -53,6 +53,12 @@ object AiProviders {
             keysUrl = "https://platform.openai.com/api-keys",
             freeHint = "Платный провайдер: ключ и оплата — на стороне OpenAI.",
         ),
+        AiProvider(
+            "routerai", "RouterAI — DeepSeek",
+            "https://routerai.ru/api/v1", "deepseek-v4.1-flash",
+            keysUrl = "https://routerai.ru/settings/keys",
+            freeHint = "Бесплатных моделей у RouterAI нет. DeepSeek V4.1 Flash — самая дешёвая: 5,32 ₽ за 1M входных и 33 ₽ за 1M выходных токенов. Оплата в рублях, без VPN.",
+        ),
         AiProvider(CUSTOM_ID, "Другой", "", ""),
     )
 

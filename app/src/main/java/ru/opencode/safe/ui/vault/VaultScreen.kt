@@ -25,6 +25,8 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -67,6 +69,7 @@ import ru.opencode.safe.data.model.FieldTemplates
 import ru.opencode.safe.data.model.Secret
 import ru.opencode.safe.data.model.UserProfile
 import ru.opencode.safe.ui.BackupState
+import ru.opencode.safe.ui.SyncDirection
 import ru.opencode.safe.ui.components.BrandAvatar
 import ru.opencode.safe.ui.components.BrandLogoIcon
 import ru.opencode.safe.ui.components.Appear
@@ -193,7 +196,7 @@ fun VaultScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item { Header(profile, secrets.size, categories.size, onOpenSettings, onOpenImageSearch) }
+            item { Header(profile, secrets.size, categories.size, backup, onOpenSettings, onOpenImageSearch) }
             if (conflictCount > 0) {
                 item {
                     ConflictCard(count = conflictCount, onClick = onOpenConflicts)
@@ -452,6 +455,7 @@ private fun Header(
     profile: UserProfile?,
     secretCount: Int,
     categoryCount: Int,
+    backup: BackupState,
     onOpenSettings: () -> Unit,
     onOpenImageSearch: () -> Unit,
 ) {
@@ -467,6 +471,7 @@ private fun Header(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            SyncIndicator(backup)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onOpenImageSearch) { Icon(Icons.Rounded.ImageSearch, "Поиск по изображению") }
@@ -474,6 +479,47 @@ private fun Header(
             Spacer(Modifier.width(4.dp))
             IconButton(onClick = onOpenSettings) { Icon(Icons.Rounded.Settings, "Настройки") }
         }
+    }
+}
+
+/** Идикатор обмена с облаком: идёт загрузка/выгрузка, ошибка или время последней синхронизации. */
+@Composable
+private fun SyncIndicator(backup: BackupState) {
+    val label: String
+    val icon: @Composable () -> Unit
+    val tint: Color
+    when {
+        backup.syncing -> {
+            label = when (backup.syncDirection) {
+                SyncDirection.UP -> "Выгрузка в облако…"
+                SyncDirection.DOWN -> "Загрузка из облака…"
+                null -> "Обмен с облаком…"
+            }
+            icon = { CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp) }
+            tint = MaterialTheme.colorScheme.primary
+        }
+        backup.error != null -> {
+            label = "Ошибка синхронизации"
+            icon = { Icon(Icons.Rounded.Warning, null, Modifier.size(13.dp)) }
+            tint = MaterialTheme.colorScheme.error
+        }
+        backup.lastSyncAt != null -> {
+            label = "Синхронизировано в ${backup.lastSyncAt}"
+            icon = { Icon(Icons.Rounded.CloudDone, null, Modifier.size(13.dp)) }
+            tint = MaterialTheme.colorScheme.primary
+        }
+        backup.autoActive -> {
+            label = "Автокопия включена"
+            icon = { Icon(Icons.Rounded.CloudDone, null, Modifier.size(13.dp)) }
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        else -> return
+    }
+    Spacer(Modifier.height(3.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        icon()
+        Spacer(Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

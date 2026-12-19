@@ -1,6 +1,7 @@
 package ru.opencode.safe.data.ai
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,6 +18,15 @@ class AiProvidersTest {
     fun listsKnownProvidersWithKeysLinks() {
         assertTrue(AiProviders.all.any { it.id == AiDefaults.PROVIDER_ID && it.keysUrl.isNotBlank() })
         assertEquals(AiProviders.all.size, AiProviders.all.map { it.id }.distinct().size)
+    }
+
+    @Test
+    fun routerAiUsesCheapestDeepSeekModel() {
+        val router = AiProviders.byId("routerai")
+        assertNotNull(router)
+        assertEquals("https://routerai.ru/api/v1", router!!.baseUrl)
+        assertEquals("deepseek-v4.1-flash", router.model)
+        assertEquals("https://routerai.ru/settings/keys", router.keysUrl)
     }
 
     @Test

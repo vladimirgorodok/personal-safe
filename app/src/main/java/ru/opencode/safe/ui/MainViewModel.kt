@@ -107,9 +107,17 @@ data class ImageSearchState(
     val error: String? = null,
 )
 
+/** Что сейчас делает обмен с облаком — показываем индикатором на главном экране. */
+enum class SyncDirection { UP, DOWN }
+
 /** Состояние резервной копии в Google Drive. */
 data class BackupState(
     val running: Boolean = false,
+    /** Идёт выгрузка или загрузка прямо сейчас. */
+    val syncing: Boolean = false,
+    val syncDirection: SyncDirection? = null,
+    /** Во сколько последний раз обменялись с облаком (для индикатора «синхронизировано»). */
+    val lastSyncAt: String? = null,
     val message: String? = null,
     val error: String? = null,
     val hasRemote: Boolean = false,
@@ -162,8 +170,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var autoBackupJob: Job? = null
 
+    /** Есть локальные изменения, которые ещё не уехали в Drive. */
+    @Volatile
+    private var needsRemoteBackup: Boolean = false
+
     /** Фоновая синхронизация: подтягивание изменений с другого устройства. */
     private var syncJob: Job? = null
+
+    /** Когда последний раз подтягивали копию из Drive (чтобы не дёргать слишком часто). */
+    @Volatile
+    private var lastSyncPullAt: Long = 0L
 
     /** Какую копию в Drive мы уже видели — чтобы не сливать одно и то же. */
     private var lastSeenRemoteId: String? = null
@@ -355,28 +371,92 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Приложение вернулось на экран: подтягиваем чужие изменения сразу. */
+    fun onAppForeground() {
+        if (_state.value.phase != Phase.READY) return
+        viewModelScope.launch {
+            val token = driveToken() ?: return@launch
+            // Не дёргаем Drive чаще чем раз в 15 секунд.
+            val now = System.currentTimeMillis()
+            if (now - lastSyncPullAt < 15_000L) return@launch
+            lastSyncPullAt = now
+            runCatching { pullAndMerge(token) }
+        }
+    }
+
+    /**
+     * Приложение ушло с экрана или закрывается: выгружаем локальные изменения сразу,
+     * не ждём отложенный таймер автокопии.
+     */
+    fun onAppBackground() {
+        flushPendingBackup()
+    }
+
+    /** Немедленно отправляет копию, если есть несохранённые в Drive изменения. */
+    fun flushPendingBackup() {
+        if (!needsRemoteBackup) return
+        val profile = data.profile ?: return
+        if (profile.isDemo) return
+        if (data.secrets.isEmpty()) return
+        if (!_state.value.display.autoBackup) return
+        autoBackupJob?.cancel()
+        autoBackupJob = viewModelScope.launch {
+            autoBackupNow()
+        }
+    }
+
     /** Тихо забирает копию из Drive и сливает её с локальным сейфом. */
     private suspend fun pullAndMerge(token: String) {
         val remote = runCatching { drive.findBackupAny(token, accountKey()) }.getOrNull() ?: return
         // Копия не менялась с прошлого раза — слиять нечего.
         val known = lastSeenRemoteId
-        if (known != null && known == remote.id && remote.modifiedTime == lastSeenRemoteTime) return
+        if (known != null && known == remote.id && remote.modifiedTime == lastSeenRemoteTime) {
+            lastSyncPullAt = System.currentTimeMillis()
+            return
+        }
         lastSeenRemoteId = remote.id
         lastSeenRemoteTime = remote.modifiedTime
+        lastSyncPullAt = System.currentTimeMillis()
 
-        val blob = runCatching { drive.download(token, remote.id) }.getOrNull() ?: return
-        if (BackupCrypto.isPassphraseBackup(blob)) return
-        // Перебираем известные ключи: копия могла быть зашифрована прежним.
-        val restored = decryptVault(blob, token) ?: return
+        syncStarted(SyncDirection.DOWN)
+        try {
+            val blob = runCatching { drive.download(token, remote.id) }.getOrNull() ?: return
+            if (BackupCrypto.isPassphraseBackup(blob)) return
+            // Перебираем известные ключи: копия могла быть зашифрована прежним.
+            val restored = decryptVault(blob, token) ?: return
 
-        val merged = mergeWith(restored) ?: return
-        val (total, incoming, conflicts) = merged
-        // Настройки ИИ тоже могли обновиться — тогда слияние нужно применить,
-        // даже если секретов не прибавилось.
-        val aiChanged = restored.aiUpdatedAt > data.aiUpdatedAt
-        if (incoming == 0 && conflicts == 0 && !aiChanged) return
-        applyMerged(merged)
+            val merged = mergeWith(restored) ?: return
+            val (total, incoming, conflicts) = merged
+            // Настройки ИИ тоже могли обновиться — тогда слияние нужно применить,
+            // даже если секретов не прибавилось.
+            val aiChanged = restored.aiUpdatedAt > data.aiUpdatedAt
+            if (incoming == 0 && conflicts == 0 && !aiChanged) {
+                syncFinished(ok = true)
+                return
+            }
+            applyMerged(merged)
+            syncFinished(ok = true)
+        } finally {
+            // Если вышли раньше через return — индикатор всё равно должен погаснуть.
+            _backup.update { if (it.syncing) it.copy(syncing = false, syncDirection = null) else it }
+        }
     }
+
+    private fun syncStarted(direction: SyncDirection) {
+        _backup.update { it.copy(syncing = true, syncDirection = direction) }
+    }
+
+    private fun syncFinished(ok: Boolean, stamp: String? = null) {
+        _backup.update {
+            it.copy(
+                syncing = false,
+                syncDirection = null,
+                lastSyncAt = if (ok) stamp ?: nowClock() else it.lastSyncAt,
+            )
+        }
+    }
+
+    private fun nowClock(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date())
 
     /**
      * Проверяет копию в Drive при запуске.
@@ -416,7 +496,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val localSecrets = data.secrets.size
         val remoteSecrets = restored.secrets.size
         _backup.update {
-            it.copy(hasRemote = true, remoteModified = remote.modifiedTime, remoteSecrets = remoteSecrets, error = null)
+            it.copy(
+                hasRemote = true,
+                remoteModified = remote.modifiedTime,
+                remoteSecrets = remoteSecrets,
+                error = null,
+                lastSyncAt = formatRemoteTime(remote.modifiedTime)?.takeLast(5),
+            )
         }
 
         // Чистая установка: копию поднимаем целиком — терять нечего.
@@ -1207,6 +1293,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Проверяет, есть ли в Google Drive сохранённая копия. */
     fun refreshDriveBackup(token: String) {
         _backup.update { it.copy(running = true, error = null, message = null) }
+        syncStarted(SyncDirection.DOWN)
         viewModelScope.launch {
             runCatching { withContext(Dispatchers.IO) { drive.findBackupAny(token, accountKey()) } }
                 .onSuccess { file ->
@@ -1223,9 +1310,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             phraseRequired = false,
                         )
                     }
+                    syncFinished(ok = true)
                 }
                 .onFailure { e ->
                     _backup.update { it.copy(running = false, error = e.message ?: "Не удалось проверить копии") }
+                    syncFinished(ok = false)
                 }
         }
     }
@@ -1319,6 +1408,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Копия после каждого изменения. Небольшая задержка — чтобы не отправлять файл на каждое нажатие. */
     private fun scheduleAutoBackup() {
+        needsRemoteBackup = true
         if (!_state.value.display.autoBackup) return
         val profile = data.profile ?: return
         if (profile.isDemo) return
@@ -1331,6 +1421,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun autoBackupNow() {
+        // Пустой сейф автоматически не выгружаем, чтобы не стереть хорошую копию в Drive.
+        if (data.secrets.isEmpty()) return
         val token = driveToken() ?: run {
             _backup.update { it.copy(autoActive = false) }
             return
@@ -1339,6 +1431,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val snapshot = data
         val payload = snapshot.toJson().toString().toByteArray(Charsets.UTF_8)
         val localSecrets = snapshot.secrets.size
+        syncStarted(SyncDirection.UP)
         runCatching {
             withContext(Dispatchers.IO) {
                 if (!guardChecked) checkRemoteSafe(token, localSecrets)
@@ -1353,6 +1446,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
             .onSuccess { saved ->
+                // Отмечаем выгруженным только если за время загрузки не появились новые правки.
+                if (data === snapshot) needsRemoteBackup = false
+                syncFinished(ok = true)
                 _backup.update {
                     it.copy(
                         hasRemote = true,
@@ -1363,6 +1459,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             .onFailure { e ->
+                syncFinished(ok = false)
                 _backup.update { it.copy(autoActive = false, error = e.message ?: "Не удалось сохранить копию") }
             }
     }
@@ -1416,6 +1513,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Ручное сохранение — явное действие, поэтому ничего не переспрашиваем. */
     fun createBackup(token: String) {
         _backup.update { it.copy(running = true, error = null, message = null) }
+        syncStarted(SyncDirection.UP)
         val snapshot = data
         val payload = snapshot.toJson().toString().toByteArray(Charsets.UTF_8)
         viewModelScope.launch {
@@ -1440,9 +1538,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             message = "Копия сохранена в Google Drive${formatRemoteTime(saved.modifiedTime)?.let { " · $it" } ?: ""}",
                         )
                     }
+                    syncFinished(ok = true)
                 }
                 .onFailure { e ->
                     _backup.update { it.copy(running = false, error = e.message ?: "Не удалось сохранить копию") }
+                    syncFinished(ok = false)
                 }
         }
     }
@@ -1454,6 +1554,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun restoreBackup(token: String, passphrase: String? = null) {
         _backup.update { it.copy(running = true, error = null, message = null) }
+        syncStarted(SyncDirection.DOWN)
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
@@ -1481,6 +1582,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             message = "Данные восстановлены: ${restored.secrets.size} секретов · ${restored.categories.size} категорий",
                         )
                     }
+                    syncFinished(ok = true)
                 }
                 .onFailure { e ->
                     val message = when {
@@ -1495,6 +1597,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             error = message ?: "Не удалось восстановить копию",
                         )
                     }
+                    syncFinished(ok = false)
                 }
         }
     }
@@ -1510,6 +1613,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun restorePreviousBackup(token: String) {
         _backup.update { it.copy(running = true, error = null, message = null) }
+        syncStarted(SyncDirection.DOWN)
         viewModelScope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
@@ -1531,6 +1635,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             message = "Возвращена предыдущая версия: ${restored.secrets.size} секретов",
                         )
                     }
+                    syncFinished(ok = true)
                 }
                 .onFailure { e ->
                     _backup.update {
@@ -1539,6 +1644,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             error = e.message ?: "Не удалось вернуть предыдущую версию",
                         )
                     }
+                    syncFinished(ok = false)
                 }
         }
     }
